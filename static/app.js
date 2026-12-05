@@ -33,8 +33,23 @@
   const btnUndo = $("btnUndo");
   const btnRedo = $("btnRedo");
   const chkShowBoxes = $("chkShowBoxes");
+  const chkShowBoxesWrap = $("chkShowBoxesWrap");
   const btnMoveMode = $("btnMoveMode");
   const btnDownload = $("btnDownload");
+  const btnMobileMenu = $("btnMobileMenu");
+  const btnCloseMobileMenu = $("btnCloseMobileMenu");
+  const mobileDrawer = $("mobileDrawer");
+  const mobileDrawerBackdrop = $("mobileDrawerBackdrop");
+  const drawerFileSlot = $("drawerFileSlot");
+  const drawerPageSlot = $("drawerPageSlot");
+  const drawerToolsSlot = $("drawerToolsSlot");
+  const drawerExportSlot = $("drawerExportSlot");
+
+  const fileCluster = docControls.querySelector('[data-cluster="file"]');
+  const pageCluster = docControls.querySelector('[data-cluster="pages"]');
+  const historyCluster = docControls.querySelector('[data-cluster="history"]');
+  const desktopToolbarNodes = Array.from(docControls.children);
+  const mobileMediaQuery = window.matchMedia("(max-width: 820px)");
 
   const canvasScroll = $("canvasScroll");
   const pageStage = $("pageStage");
@@ -976,8 +991,46 @@
 
   btnDownload.addEventListener("click", () => {
     if (!state.docId) return;
+    setMobileDrawerOpen(false);
     window.location.href = `/api/doc/${state.docId}/download`;
   });
+
+  function setMobileDrawerOpen(open) {
+    const isOpen = Boolean(open) && mobileMediaQuery.matches;
+    mobileDrawer.hidden = !isOpen;
+    mobileDrawerBackdrop.hidden = !isOpen;
+    btnMobileMenu.setAttribute("aria-expanded", String(isOpen));
+    if (isOpen) {
+      btnCloseMobileMenu.focus();
+    }
+  }
+
+  function syncMobileToolbarSlots() {
+    if (mobileMediaQuery.matches) {
+      if (fileCluster) drawerFileSlot.appendChild(fileCluster);
+      if (pageCluster) drawerPageSlot.appendChild(pageCluster);
+      if (historyCluster) drawerToolsSlot.appendChild(historyCluster);
+      if (chkShowBoxesWrap) drawerToolsSlot.appendChild(chkShowBoxesWrap);
+      if (btnDownload) drawerExportSlot.appendChild(btnDownload);
+    } else {
+      setMobileDrawerOpen(false);
+      desktopToolbarNodes.forEach((node) => docControls.appendChild(node));
+    }
+  }
+
+  btnMobileMenu.addEventListener("click", () => {
+    setMobileDrawerOpen(mobileDrawer.hidden);
+  });
+  btnCloseMobileMenu.addEventListener("click", () => setMobileDrawerOpen(false));
+  mobileDrawerBackdrop.addEventListener("click", () => setMobileDrawerOpen(false));
+  $("btnOpenNew").addEventListener("click", () => setMobileDrawerOpen(false));
+
+  if (mobileMediaQuery.addEventListener) {
+    mobileMediaQuery.addEventListener("change", syncMobileToolbarSlots);
+  } else if (mobileMediaQuery.addListener) {
+    mobileMediaQuery.addListener(syncMobileToolbarSlots);
+  }
+  syncMobileToolbarSlots();
 
   // Sync inline input & inspector textarea
   inlineInput.addEventListener("input", () => {
@@ -1085,6 +1138,12 @@
     if (e.key.toLowerCase() === "m" && state.docId && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
       setMoveMode(!state.moveMode);
+      return;
+    }
+
+    if (e.key === "Escape" && !mobileDrawer.hidden) {
+      e.preventDefault();
+      setMobileDrawerOpen(false);
       return;
     }
 
