@@ -6,8 +6,10 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import tempfile
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -574,7 +576,17 @@ class DocumentStore:
         except Exception:
             pass
 
+    def _cleanup_old_sessions(self, max_age_seconds: int = 12 * 3600) -> None:
+        cutoff = time.time() - max_age_seconds
+        try:
+            for entry in os.scandir(self._base_dir):
+                if entry.is_dir() and entry.stat().st_mtime < cutoff:
+                    shutil.rmtree(entry.path, ignore_errors=True)
+        except Exception:
+            pass
+
     def create(self, filename: str, pdf_bytes: bytes) -> PdfSession:
+        self._cleanup_old_sessions()
         doc_id = uuid.uuid4().hex[:12]
         test_doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
         if len(test_doc) == 0:
