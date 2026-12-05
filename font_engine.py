@@ -8,7 +8,6 @@ characters missing from a subsetted font.
 
 from __future__ import annotations
 
-import glob
 import io
 import os
 import re
@@ -234,13 +233,18 @@ class SystemFontIndex:
             font_dirs = [
                 os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"),
                 os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Windows", "Fonts"),
+                "/usr/share/fonts",
+                "/usr/local/share/fonts",
+                os.path.expanduser("~/.local/share/fonts"),
+                os.path.expanduser("~/.fonts"),
             ]
             paths: List[str] = []
             for d in font_dirs:
                 if d and os.path.isdir(d):
-                    paths.extend(glob.glob(os.path.join(d, "*.ttf")))
-                    paths.extend(glob.glob(os.path.join(d, "*.otf")))
-                    paths.extend(glob.glob(os.path.join(d, "*.ttc")))
+                    for root, _dirs, files in os.walk(d):
+                        for fn in files:
+                            if fn.lower().endswith((".ttf", ".otf", ".ttc")):
+                                paths.append(os.path.join(root, fn))
 
             for path in paths:
                 ext = os.path.splitext(path)[1].lower()
