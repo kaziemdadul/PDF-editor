@@ -28,6 +28,8 @@
       underline: false,
       strike: false,
     },
+    segments: [],         // [{ text, fontChoice, size, colorHex, bold, italic, underline, strike }]
+    lastInlineSelection: null, // { start, end }
   };
 
   // DOM refs
@@ -466,9 +468,337 @@
     }
   }
 
+  function getFontLabelForChoice(choice) {
+    for (const opt of inlineFontSelect.options) {
+      if (opt.value === choice) {
+        return opt.textContent.replace(/^Original:\s*/i, "");
+      }
+    }
+    return "Font";
+  }
+
   function getSelectedFontDisplayName() {
-    const opt = inlineFontSelect.options[inlineFontSelect.selectedIndex];
-    return opt ? opt.textContent : "Font";
+    return getFontLabelForChoice(state.editorFormat.fontChoice);
+  }
+
+  function cloneFmt(f) {
+    return {
+      fontChoice: f.fontChoice || "__original__",
+      size: Number(f.size) || 12,
+      colorHex: (f.colorHex || "#18181b").toLowerCase(),
+      bold: Boolean(f.bold),
+      italic: Boolean(f.italic),
+      underline: Boolean(f.underline),
+      strike: Boolean(f.strike),
+    };
+  }
+
+  function sameFmt(a, b) {
+    return (
+      a.fontChoice === b.fontChoice &&
+      Math.abs(a.size - b.size) < 0.05 &&
+      a.colorHex.toLowerCase() === b.colorHex.toLowerCase() &&
+      Boolean(a.bold) === Boolean(b.bold) &&
+      Boolean(a.italic) === Boolean(b.italic) &&
+      Boolean(a.underline) === Boolean(b.underline) &&
+      Boolean(a.strike) === Boolean(b.strike)
+    );
+  }
+
+  function normalizeSegments(segs) {
+    const out = [];
+    for (const s of segs) {
+      if (!s || !s.text) continue;
+      const fmt = cloneFmt(s);
+      if (out.length > 0 && sameFmt(out[out.length - 1], fmt)) {
+        out[out.length - 1].text += s.text;
+      } else {
+        out.push({ ...fmt, text: s.text });
+      }
+    }
+    return out;
+  }
+
+  function getRichPlainText() {
+    return state.segments.map((s) => s.text).join("");
+  }
+
+  function getCssFontForChoice(fontChoice) {
+    const label = getFontLabelForChoice(fontChoice);
+    if (/courier|consola|mono/i.test(label)) {
+      return "var(--mono)";
+    }
+    if (/times|georgia|cambria|garamond|serif/i.test(label)) {
+      return `"${label.split(/[-,]/)[0].trim()}", Georgia, serif`;
+    }
+    if (fontChoice && fontChoice !== "__original__") {
+      return `"${label.split(/[-,]/)[0].trim()}", var(--sans)`;
+    }
+    return "inherit";
+  }
+
+  function getSelectionOffsets(root) {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return null;
+    const range = sel.getRangeAt(0);
+    if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) {
+      return null;
+    }
+
+    const measureOffset = (targetNode, targetOffset) => {
+      let count = 0;
+      let done = false;
+      const walk = (node) => {
+        if (done) return;
+        if (node === targetNode) {
+          if (node.nodeType === Node.TEXT_NODE) {
+            count += targetOffset;
+          } else {
+            const kids = node.childNodes;
+            for (let i = 0; i < targetOffset && i < kids.length; i += 1) {
+              count += getNodeTextLength(kids[i]);
+            }
+          }
+          done = true;
+          return;
+        }
+        if (node.nodeType === Node.TEXT_NODE) {
+          count += node.nodeValue.length;
+        } else if (node.nodeName === "BR") {
+          count += 1;
+        } else {
+          for (const child of node.childNodes) {
+            walk(child);
+            if (done) return;
+          }
+        }
+      };
+      walk(root);
+      return count;
+    };
+
+    const a = measureOffset(range.startContainer, range.startOffset);
+    const b = measureOffset(range.endContainer, range.endOffset);
+    return { start: Math.min(a, b), end: Math.max(a, b) };
+  }
+
+  function getNodeTextLength(node) {
+    if (node.nodeType === Node.TEXT_NODE) return node.nodeValue.length;
+    if (node.nodeName === "BR") return 1;
+    let total = 0;
+    for (const child of node.childNodes) {
+      total += getNodeTextLength(child);
+    }
+    return total;
+  }
+
+  function setSelectionOffsets(root, start, end) {
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = document.createRange();
+    let pos = 0;
+    let startSet = false;
+    let endSet = false;
+
+    const walk = (node) => {
+      if (endSet) return;
+      if (node.nodeType === Node.TEXT_NODE) {
+        const len = node.nodeValue.length;
+        if (!startSet && pos + len >= start) {
+          range.setStart(node, Math.max(0, start - pos));
+          startSet = true;
+        }
+        if (startSet && pos + len >= end) {
+          range.setEnd(node, Math.max(0, end - pos));
+          endSet = true;
+          return;
+        }
+        pos += len;
+      } else {
+        for (const child of node.childNodes) {
+          walk(child);
+          if (endSet) return;
+        }
+      }
+    };
+    walk(root);
+
+    if (!startSet) {
+      range.selectNodeContents(root);
+      range.collapse(false);
+    } else if (!endSet) {
+      range.setEnd(root, root.childNodes.length);
+    }
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  function readSegmentsFromDom() {
+    const out = [];
+    const base = cloneFmt(state.editorFormat);
+
+    const walk = (node, fmt) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (node.nodeValue) {
+          out.push({ ...fmt, text: node.nodeValue });
+        }
+        return;
+      }
+      if (node.nodeName === "BR") {
+        out.push({ ...fmt, text: "\n" });
+        return;
+      }
+
+      let nextFmt = { ...fmt };
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        const ds = node.dataset;
+        if (ds && ds.fontChoice !== undefined) {
+          nextFmt = {
+            fontChoice: ds.fontChoice,
+            size: Number(ds.size) || base.size,
+            colorHex: ds.colorHex || base.colorHex,
+            bold: ds.bold === "1",
+            italic: ds.italic === "1",
+            underline: ds.underline === "1",
+            strike: ds.strike === "1",
+          };
+        } else {
+          const tag = node.tagName;
+          if (tag === "B" || tag === "STRONG") nextFmt.bold = true;
+          if (tag === "I" || tag === "EM") nextFmt.italic = true;
+          if (tag === "U") nextFmt.underline = true;
+          if (tag === "S" || tag === "STRIKE" || tag === "DEL") nextFmt.strike = true;
+        }
+      }
+
+      const isBlock =
+        node !== inlineInput &&
+        node.nodeType === Node.ELEMENT_NODE &&
+        (node.tagName === "DIV" || node.tagName === "P");
+      if (isBlock && out.length > 0 && !out[out.length - 1].text.endsWith("\n")) {
+        out.push({ ...nextFmt, text: "\n" });
+      }
+      for (const child of node.childNodes) {
+        walk(child, nextFmt);
+      }
+    };
+
+    walk(inlineInput, base);
+    return normalizeSegments(out);
+  }
+
+  function renderRichSegments(restoreSel = null) {
+    inlineInput.textContent = "";
+    const baseSize = Number(state.selectedSpan?.size) || Number(state.editorFormat.size) || 12;
+
+    for (const seg of state.segments) {
+      const span = document.createElement("span");
+      span.className = "rt-seg";
+      span.dataset.fontChoice = seg.fontChoice;
+      span.dataset.size = String(seg.size);
+      span.dataset.colorHex = seg.colorHex;
+      span.dataset.bold = seg.bold ? "1" : "0";
+      span.dataset.italic = seg.italic ? "1" : "0";
+      span.dataset.underline = seg.underline ? "1" : "0";
+      span.dataset.strike = seg.strike ? "1" : "0";
+
+      span.style.fontWeight = seg.bold ? "700" : "400";
+      span.style.fontStyle = seg.italic ? "italic" : "normal";
+      span.style.textDecoration =
+        [seg.underline ? "underline" : "", seg.strike ? "line-through" : ""]
+          .filter(Boolean)
+          .join(" ") || "none";
+      span.style.color = seg.colorHex;
+      span.style.fontFamily = getCssFontForChoice(seg.fontChoice);
+      if (Math.abs(seg.size - baseSize) >= 0.5) {
+        const previewPx = Math.max(11, Math.min(24, Math.round(15 * (seg.size / baseSize))));
+        span.style.fontSize = `${previewPx}px`;
+      }
+
+      span.textContent = seg.text;
+      inlineInput.appendChild(span);
+    }
+
+    if (restoreSel) {
+      setSelectionOffsets(inlineInput, restoreSel.start, restoreSel.end);
+      state.lastInlineSelection = { ...restoreSel };
+    }
+    autoResizeInlineInput();
+  }
+
+  function updateToolbarFromSelection() {
+    if (inlinePopover.hidden) return;
+    const sel = getSelectionOffsets(inlineInput) || state.lastInlineSelection;
+    if (!sel || state.segments.length === 0) {
+      syncFormatUI();
+      return;
+    }
+
+    const totalLen = getRichPlainText().length;
+    const probePos = sel.start < sel.end ? sel.start : Math.max(0, Math.min(totalLen - 1, sel.start - 1));
+    let pos = 0;
+    for (const seg of state.segments) {
+      const end = pos + seg.text.length;
+      if (probePos >= pos && probePos < end) {
+        state.editorFormat = cloneFmt(seg);
+        break;
+      }
+      pos = end;
+    }
+    syncFormatUI();
+  }
+
+  function applyFormatChange(patchFn) {
+    const activeSel = getSelectionOffsets(inlineInput) || state.lastInlineSelection;
+    const plain = getRichPlainText();
+
+    // Case 1: Specific text range is selected inside the box -> style ONLY that range
+    if (activeSel && activeSel.start < activeSel.end && plain.length > 0) {
+      const selStart = activeSel.start;
+      const selEnd = Math.min(plain.length, activeSel.end);
+      const nextSegs = [];
+      let pos = 0;
+
+      for (const seg of state.segments) {
+        const segStart = pos;
+        const segEnd = pos + seg.text.length;
+        pos = segEnd;
+
+        if (segEnd <= selStart || segStart >= selEnd) {
+          nextSegs.push(seg);
+          continue;
+        }
+        if (segStart < selStart) {
+          nextSegs.push({ ...cloneFmt(seg), text: seg.text.slice(0, selStart - segStart) });
+        }
+        const ovStart = Math.max(segStart, selStart) - segStart;
+        const ovEnd = Math.min(segEnd, selEnd) - segStart;
+        const patched = patchFn(cloneFmt(seg));
+        nextSegs.push({ ...patched, text: seg.text.slice(ovStart, ovEnd) });
+        if (segEnd > selEnd) {
+          nextSegs.push({ ...cloneFmt(seg), text: seg.text.slice(selEnd - segStart) });
+        }
+      }
+
+      state.segments = normalizeSegments(nextSegs);
+      state.editorFormat = patchFn(cloneFmt(state.editorFormat));
+      renderRichSegments({ start: selStart, end: selEnd });
+      inlineInput.focus();
+      setSelectionOffsets(inlineInput, selStart, selEnd);
+      updateToolbarFromSelection();
+      return;
+    }
+
+    // Case 2: No text highlighted — if uniform (1 segment), apply to whole text; if mixed, update active typing style
+    state.editorFormat = patchFn(cloneFmt(state.editorFormat));
+    if (state.segments.length <= 1) {
+      state.segments = state.segments.map((seg) => ({
+        ...patchFn(cloneFmt(seg)),
+        text: seg.text,
+      }));
+      renderRichSegments(activeSel);
+    }
+    syncFormatUI();
   }
 
   function syncFormatUI() {
@@ -493,29 +823,17 @@
       b2.setAttribute("aria-pressed", String(active));
     }
 
-    // Live style preview inside the text edit box
-    const decor = [fmt.underline ? "underline" : "", fmt.strike ? "line-through" : ""]
-      .filter(Boolean)
-      .join(" ") || "none";
-    const fontLabel = getSelectedFontDisplayName().replace(/^Original:\s*/i, "");
-    let previewFamily = "inherit";
-    if (/courier|consola|mono/i.test(fontLabel)) {
-      previewFamily = "var(--mono)";
-    } else if (/times|georgia|cambria|garamond|serif/i.test(fontLabel)) {
-      previewFamily = `"${fontLabel.split(/[-,]/)[0].trim()}", Georgia, serif`;
-    } else if (fmt.fontChoice !== "__original__") {
-      previewFamily = `"${fontLabel.split(/[-,]/)[0].trim()}", var(--sans)`;
-    }
+    const decor =
+      [fmt.underline ? "underline" : "", fmt.strike ? "line-through" : ""]
+        .filter(Boolean)
+        .join(" ") || "none";
+    inspTextarea.style.fontWeight = fmt.bold ? "700" : "400";
+    inspTextarea.style.fontStyle = fmt.italic ? "italic" : "normal";
+    inspTextarea.style.textDecoration = decor;
+    inspTextarea.style.color = fmt.colorHex;
+    inspTextarea.style.fontFamily = getCssFontForChoice(fmt.fontChoice);
 
-    for (const ta of [inlineInput, inspTextarea]) {
-      ta.style.fontWeight = fmt.bold ? "700" : "400";
-      ta.style.fontStyle = fmt.italic ? "italic" : "normal";
-      ta.style.textDecoration = decor;
-      ta.style.color = fmt.colorHex;
-      ta.style.fontFamily = previewFamily;
-    }
-
-    checkLiveSubset(inlineInput.value);
+    checkLiveSubset(getRichPlainText());
   }
 
   function updateCopiedBanner() {
@@ -960,7 +1278,7 @@
 
     // Populate Font dropdowns with PDF original font FIRST so font never changes accidentally
     populateFontSelects(origLabel);
-    state.editorFormat = {
+    const baseFmt = {
       fontChoice: "__original__",
       size: Number(sp.size) || 12,
       colorHex: sp.color_hex || "#18181b",
@@ -969,9 +1287,11 @@
       underline: Boolean(sp.underline),
       strike: Boolean(sp.strike),
     };
+    state.editorFormat = cloneFmt(baseFmt);
+    state.segments = [{ ...baseFmt, text: sp.text }];
+    state.lastInlineSelection = null;
 
     inspTextarea.value = sp.text;
-    inlineInput.value = sp.text;
     inlineLockDot.hidden = false;
     inlineFontLabel.textContent = `${origLabel} · ${sp.size}pt`;
     btnInlineApply.textContent = "Apply";
@@ -997,10 +1317,11 @@
     inlinePopover.style.top = `${Math.round(popTop)}px`;
     inlinePopover.hidden = false;
 
+    renderRichSegments();
     syncFormatUI();
-    autoResizeInlineInput();
     inlineInput.focus();
-    inlineInput.select();
+    setSelectionOffsets(inlineInput, sp.text.length, sp.text.length);
+    state.lastInlineSelection = { start: sp.text.length, end: sp.text.length };
 
     if (!state.fontsLoaded) {
       ensureSystemFontsLoaded().then(() => {
@@ -1047,7 +1368,11 @@
         underline: Boolean(prefill.underline),
         strike: Boolean(prefill.strike),
       };
-      inlineInput.value = prefill.text || "";
+      if (prefill.segments && prefill.segments.length > 0) {
+        state.segments = normalizeSegments(prefill.segments);
+      } else {
+        state.segments = prefill.text ? [{ ...cloneFmt(state.editorFormat), text: prefill.text }] : [];
+      }
     } else {
       state.editorFormat = {
         fontChoice: defaultFontChoice,
@@ -1058,8 +1383,9 @@
         underline: false,
         strike: false,
       };
-      inlineInput.value = "";
+      state.segments = [];
     }
+    state.lastInlineSelection = null;
 
     inlineLockDot.hidden = true;
     inlineFontLabel.textContent = "Add New Text";
@@ -1083,8 +1409,8 @@
     inlinePopover.style.top = `${Math.round(popTop)}px`;
     inlinePopover.hidden = false;
 
+    renderRichSegments();
     syncFormatUI();
-    autoResizeInlineInput();
     inlineInput.focus();
   }
 
@@ -1110,8 +1436,10 @@
     const sp = state.selectedSpan;
     if (!sp || !state.pageData) return;
 
-    const fmt = state.editorFormat;
+    const isMixed = state.segments.length > 1;
+    const fmt = state.segments.length === 1 ? state.segments[0] : state.editorFormat;
     const styleModified =
+      isMixed ||
       fmt.fontChoice !== "__original__" ||
       fmt.bold !== Boolean(sp.is_bold) ||
       fmt.italic !== Boolean(sp.is_italic) ||
@@ -1121,10 +1449,11 @@
       fmt.colorHex.toLowerCase() !== (sp.color_hex || "").toLowerCase();
 
     if (styleModified) {
-      const msg =
-        fmt.fontChoice === "__original__"
-          ? "Original font preserved with updated style/size/color."
-          : `Font updated to "${getSelectedFontDisplayName()}".`;
+      const msg = isMixed
+        ? "Partial formatting active — unselected text keeps original PDF font."
+        : fmt.fontChoice === "__original__"
+        ? "Original font preserved with updated style/size/color."
+        : `Font updated to "${getSelectedFontDisplayName()}".`;
       setStatusMessage(inspSubsetLive, "status-info", msg);
       setStatusMessage(inlineSubsetStatus, "status-info", msg);
       return;
@@ -1198,7 +1527,22 @@
     btnInspDelete.disabled = busy;
   }
 
-  function rememberCopiedFormat(text, fontName, fontKey = null) {
+  function buildApiSegments(segments = state.segments) {
+    return segments
+      .filter((s) => s.text && s.text.length > 0)
+      .map((s) => ({
+        text: s.text,
+        font_choice: s.fontChoice,
+        size: s.size,
+        color_hex: s.colorHex,
+        bold: s.bold,
+        italic: s.italic,
+        underline: s.underline,
+        strike: s.strike,
+      }));
+  }
+
+  function rememberCopiedFormat(text, fontName, fontKey = null, segments = null) {
     const fmt = state.editorFormat;
     state.copiedFormat = {
       text,
@@ -1212,6 +1556,7 @@
       italic: fmt.italic,
       underline: fmt.underline,
       strike: fmt.strike,
+      segments: segments ? segments.map((s) => ({ ...cloneFmt(s), text: s.text })) : null,
     };
     updateCopiedBanner();
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1223,10 +1568,12 @@
     if (!state.selectedSpan || !state.docId || state.busy) return;
     const sp = state.selectedSpan;
     const fmt = state.editorFormat;
-    const dupText = inlineInput.value || sp.text;
+    const currentText = getRichPlainText();
+    const dupText = currentText || sp.text;
+    const apiSegs = currentText ? buildApiSegments() : null;
     const fontLabel = getSelectedFontDisplayName().replace(/^Original:\s*/i, "");
 
-    rememberCopiedFormat(dupText, fontLabel, sp.font_key);
+    rememberCopiedFormat(dupText, fontLabel, sp.font_key, state.segments);
     setBusy(true);
     try {
       const res = await apiJson(
@@ -1244,6 +1591,7 @@
             italic: fmt.italic,
             underline: fmt.underline,
             strike: fmt.strike,
+            segments: apiSegs,
           }),
         }
       );
@@ -1295,6 +1643,7 @@
     if (!pos) return;
     const fmt = overrideFormat || state.editorFormat;
     const baselineY = pos.y + (Number(fmt.size) || 12) * 0.35;
+    const apiSegs = !overrideFormat && state.segments.length > 0 ? buildApiSegments() : null;
 
     setBusy(true);
     try {
@@ -1316,6 +1665,7 @@
             strike: fmt.strike,
             source_page_num: fmt.sourcePageNum ?? null,
             source_font_key: fmt.fontKey ?? null,
+            segments: apiSegs,
           }),
         }
       );
@@ -1347,20 +1697,23 @@
 
   async function applyCurrentEdit(newTextOverride = null) {
     if (state.addTargetPos) {
-      const txt = newTextOverride !== null ? newTextOverride : inlineInput.value;
+      const txt = newTextOverride !== null ? newTextOverride : getRichPlainText();
       await commitAddText(txt);
       return;
     }
 
     if (!state.selectedSpan || !state.docId || state.busy) return;
     const sp = state.selectedSpan;
-    const fmt = state.editorFormat;
-    const newText = newTextOverride !== null ? newTextOverride : inspTextarea.value;
-    const isDelete = newText === "";
+    const isDelete = newTextOverride === "";
+    const newText = isDelete ? "" : newTextOverride !== null ? newTextOverride : getRichPlainText();
+    const activeSegs = isDelete ? [] : state.segments;
+    const isMixed = activeSegs.length > 1;
+    const fmt = activeSegs.length === 1 ? activeSegs[0] : state.editorFormat;
 
     const styleChanged =
       !isDelete &&
-      (fmt.fontChoice !== "__original__" ||
+      (isMixed ||
+        fmt.fontChoice !== "__original__" ||
         Math.abs(fmt.size - Number(sp.size)) >= 0.05 ||
         fmt.colorHex.toLowerCase() !== (sp.color_hex || "").toLowerCase() ||
         fmt.bold !== Boolean(sp.is_bold) ||
@@ -1393,6 +1746,7 @@
             italic: fmt.italic,
             underline: fmt.underline,
             strike: fmt.strike,
+            segments: isDelete ? null : buildApiSegments(activeSegs),
           }),
         }
       );
@@ -1610,25 +1964,68 @@
   }
   syncMobileToolbarSlots();
 
-  // Sync inline input & inspector textarea
+  // Sync rich-text inlineInput & inspector textarea
   inlineInput.addEventListener("input", () => {
-    inspTextarea.value = inlineInput.value;
+    state.segments = readSegmentsFromDom();
+    const plain = getRichPlainText();
+    inspTextarea.value = plain;
+    const curSel = getSelectionOffsets(inlineInput);
+    if (curSel) state.lastInlineSelection = curSel;
     autoResizeInlineInput();
-    checkLiveSubset(inlineInput.value);
+    checkLiveSubset(plain);
   });
+
+  inlineInput.addEventListener("paste", (e) => {
+    e.preventDefault();
+    const plain = (e.clipboardData || window.clipboardData).getData("text/plain") || "";
+    document.execCommand("insertText", false, plain);
+  });
+
+  const trackInlineSelection = () => {
+    const sel = getSelectionOffsets(inlineInput);
+    if (sel) {
+      state.lastInlineSelection = sel;
+      updateToolbarFromSelection();
+    }
+  };
+  inlineInput.addEventListener("mouseup", trackInlineSelection);
+  inlineInput.addEventListener("keyup", trackInlineSelection);
+  document.addEventListener("selectionchange", () => {
+    if (document.activeElement === inlineInput) {
+      const sel = getSelectionOffsets(inlineInput);
+      if (sel) {
+        state.lastInlineSelection = sel;
+        updateToolbarFromSelection();
+      }
+    }
+  });
+
   inspTextarea.addEventListener("input", () => {
-    inlineInput.value = inspTextarea.value;
-    autoResizeInlineInput();
-    checkLiveSubset(inspTextarea.value);
+    const txt = inspTextarea.value;
+    state.segments = txt ? [{ ...cloneFmt(state.editorFormat), text: txt }] : [];
+    renderRichSegments();
+    checkLiveSubset(txt);
   });
 
   inlineInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      applyCurrentEdit(inlineInput.value);
+      applyCurrentEdit(getRichPlainText());
+    } else if (e.key === "Enter" && e.shiftKey) {
+      e.preventDefault();
+      document.execCommand("insertText", false, "\n");
     } else if (e.key === "Escape") {
       e.preventDefault();
       deselectSpan();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+      e.preventDefault();
+      applyFormatChange((f) => ({ ...f, bold: !f.bold }));
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "i") {
+      e.preventDefault();
+      applyFormatChange((f) => ({ ...f, italic: !f.italic }));
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "u") {
+      e.preventDefault();
+      applyFormatChange((f) => ({ ...f, underline: !f.underline }));
     }
   });
 
@@ -1672,40 +2069,52 @@
   inspTextarea.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      applyCurrentEdit(inspTextarea.value);
+      applyCurrentEdit(null);
     } else if (e.key === "Escape") {
       e.preventDefault();
       deselectSpan();
     }
   });
 
-  // Sync font, size, color, and B/I/U/S formatting between Inline Popover & Inspector
+  // Sync font, size, color, and B/I/U/S formatting between Inline Popover & Inspector (supports partial text selection)
   for (const sel of [inlineFontSelect, inspFontSelect]) {
     sel.addEventListener("change", () => {
-      state.editorFormat.fontChoice = sel.value;
-      syncFormatUI();
+      const val = sel.value;
+      applyFormatChange((f) => ({ ...f, fontChoice: val }));
     });
   }
   for (const inp of [inlineSizeInput, inspSizeInput]) {
     inp.addEventListener("input", () => {
       const val = parseFloat(inp.value);
       if (!Number.isNaN(val) && val >= 4 && val <= 144) {
-        state.editorFormat.size = val;
-        syncFormatUI();
+        applyFormatChange((f) => ({ ...f, size: val }));
       }
     });
   }
   for (const clr of [inlineColorInput, inspColorInput]) {
     clr.addEventListener("input", () => {
-      state.editorFormat.colorHex = clr.value;
-      syncFormatUI();
+      const val = clr.value;
+      applyFormatChange((f) => ({ ...f, colorHex: val }));
     });
   }
 
   const toggleStyle = (key) => {
-    state.editorFormat[key] = !state.editorFormat[key];
-    syncFormatUI();
+    const nextVal = !state.editorFormat[key];
+    applyFormatChange((f) => ({ ...f, [key]: nextVal }));
   };
+  for (const btn of [
+    btnInlineBold,
+    btnInspBold,
+    btnInlineItalic,
+    btnInspItalic,
+    btnInlineUnderline,
+    btnInspUnderline,
+    btnInlineStrike,
+    btnInspStrike,
+  ]) {
+    // Keep text selection alive inside contenteditable when clicking style buttons
+    btn.addEventListener("mousedown", (e) => e.preventDefault());
+  }
   btnInlineBold.addEventListener("click", () => toggleStyle("bold"));
   btnInspBold.addEventListener("click", () => toggleStyle("bold"));
   btnInlineItalic.addEventListener("click", () => toggleStyle("italic"));
@@ -1724,9 +2133,9 @@
     if (state.selectedSpan) {
       duplicateSelectedSpan();
     } else if (state.addTargetPos) {
-      const txt = inlineInput.value;
+      const txt = getRichPlainText();
       if (txt) {
-        rememberCopiedFormat(txt, getSelectedFontDisplayName());
+        rememberCopiedFormat(txt, getSelectedFontDisplayName(), null, state.segments);
         showToast("Copied text & format", "ok", 2200);
       }
     }
@@ -1741,9 +2150,9 @@
     }
   });
 
-  btnInlineApply.addEventListener("click", () => applyCurrentEdit(inlineInput.value));
+  btnInlineApply.addEventListener("click", () => applyCurrentEdit(getRichPlainText()));
   btnInlineCancel.addEventListener("click", deselectSpan);
-  btnInspApply.addEventListener("click", () => applyCurrentEdit(inspTextarea.value));
+  btnInspApply.addEventListener("click", () => applyCurrentEdit(getRichPlainText()));
   btnInspCopy.addEventListener("click", duplicateSelectedSpan);
   btnInspDelete.addEventListener("click", () => applyCurrentEdit(""));
   btnDeselect.addEventListener("click", deselectSpan);

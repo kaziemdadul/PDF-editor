@@ -149,7 +149,7 @@
               <span class="lock-dot" id="inlineLockDot" aria-hidden="true"></span>
               <span class="inline-font-label" id="inlineFontLabel">Font Locked</span>
               <div class="inline-meta-actions">
-                <span class="inline-hint">Enter apply · Esc cancel</span>
+                <span class="inline-hint">Select words to style part · Enter apply</span>
                 <button type="button" class="btn-inline-icon" id="btnInlineCopy" title="Copy / Duplicate text with same format" aria-label="Copy selected text with same format">
                   <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="5.5" y="5.5" width="8" height="8" rx="1.4"/>
@@ -179,7 +179,7 @@
               </div>
             </div>
 
-            <textarea id="inlineInput" rows="2" aria-label="Edit selected PDF text" autocomplete="off" spellcheck="false"></textarea>
+            <div id="inlineInput" class="rich-inline-input" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Edit selected PDF text" spellcheck="false" data-placeholder="Type text..."></div>
             <div class="inline-footer">
               <div class="inline-subset-status" id="inlineSubsetStatus" aria-live="polite"></div>
               <div class="inline-actions">

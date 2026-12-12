@@ -931,7 +931,8 @@ body.add-mode .span-box:hover {
   border-radius: 3px;
 }
 
-#inlineInput {
+#inlineInput,
+.rich-inline-input {
   width: 100%;
   min-height: 64px;
   max-height: 240px;
@@ -942,9 +943,23 @@ body.add-mode .span-box:hover {
   padding: 10px 12px;
   font-family: inherit;
   font-size: 15px;
-  line-height: 1.45;
+  line-height: 1.5;
   resize: vertical;
   overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  cursor: text;
+  user-select: text;
+}
+
+#inlineInput:empty::before {
+  content: attr(data-placeholder);
+  color: var(--ink-muted);
+  pointer-events: none;
+}
+
+.rt-seg {
+  white-space: pre-wrap;
 }
 
 #inlineInput:focus {

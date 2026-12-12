@@ -426,7 +426,7 @@ class SystemFontIndex:
                             glyph_ok = 0
                     except Exception:
                         glyph_ok = 0
-                return (glyph_ok, ps_exact, style_score)
+                return (glyph_ok, style_score, ps_exact)
 
             unique.sort(key=score, reverse=True)
             best = unique[0]
@@ -810,7 +810,10 @@ class PdfFontManager:
             base_fam = strip_style_suffixes(primary_font.pdf_name if primary_font else orig_font_name)
             family_label = base_fam
             doc_var = self.find_family_variant_in_doc(base_fam, want_bold, want_italic, text)
-            if doc_var:
+            if doc_var and (
+                all(doc_var.has_char(ch) or ch in (" ", "\xa0") for ch in text)
+                or SYSTEM_FONTS.find_match(base_fam, is_bold=want_bold, is_italic=want_italic) is not None
+            ):
                 chosen_rf = doc_var
             else:
                 if primary_font and primary_font.is_standard14:

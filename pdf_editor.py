@@ -214,6 +214,166 @@ def _insert_runs_and_decorations(
     return total_w
 
 
+def _plan_segments(
+    fm: PdfFontManager,
+    page: pymupdf.Page,
+    primary_rf: Optional[ResolvedFont],
+    orig_font_name: str,
+    orig_flags: int,
+    segments_in: List[dict],
+    default_size: float,
+    default_hex: str,
+    default_bold: bool,
+    default_italic: bool,
+    default_underline: bool,
+    default_strike: bool,
+) -> Tuple[List[dict], dict]:
+    """Plan font runs for a list of styled text segments and return a merged font_report."""
+    planned: List[dict] = []
+    all_modes: set = set()
+    all_missing: set = set()
+    exact_all = True
+    primary_label = primary_rf.pdf_name if primary_rf else strip_subset_prefix(orig_font_name)
+    matched_sys: Optional[str] = None
+    fallback_lbl: Optional[str] = None
+
+    for seg in segments_in:
+        seg_text = seg.get("text") or ""
+        if seg_text == "":
+            continue
+        seg_choice = seg.get("font_choice") or "__original__"
+        seg_size = max(4.0, min(144.0, float(seg["size"]))) if seg.get("size") is not None else default_size
+        seg_hex = (seg.get("color_hex") or default_hex).lower()
+        seg_bold = default_bold if seg.get("bold") is None else bool(seg["bold"])
+        seg_italic = default_italic if seg.get("italic") is None else bool(seg["italic"])
+        seg_u = default_underline if seg.get("underline") is None else bool(seg["underline"])
+        seg_s = default_strike if seg.get("strike") is None else bool(seg["strike"])
+
+        runs, rep = fm.plan_styled_runs(
+            page=page,
+            primary_font=primary_rf,
+            orig_font_name=orig_font_name,
+            orig_flags=orig_flags,
+            text=seg_text,
+            font_choice=seg_choice,
+            target_bold=seg_bold,
+            target_italic=seg_italic,
+        )
+        planned.append({
+            "text": seg_text,
+            "runs": runs,
+            "size": seg_size,
+            "rgb": _hex_to_rgb(seg_hex),
+            "underline": seg_u,
+            "strike": seg_s,
+        })
+        exact_all = exact_all and bool(rep.get("exact_font_preserved"))
+        all_modes.update(rep.get("modes_used") or [])
+        all_missing.update(rep.get("missing_from_subset") or [])
+        if rep.get("matched_system_font"):
+            matched_sys = rep["matched_system_font"]
+        if rep.get("fallback_font"):
+            fallback_lbl = rep["fallback_font"]
+        if len(planned) == 1 and rep.get("primary_font"):
+            primary_label = rep["primary_font"]
+
+    report = {
+        "exact_font_preserved": exact_all,
+        "primary_font": primary_label,
+        "modes_used": sorted(all_modes),
+        "missing_from_subset": sorted(all_missing),
+        "matched_system_font": matched_sys,
+        "fallback_font": fallback_lbl,
+    }
+    return planned, report
+
+
+def _render_planned_segments(
+    page: pymupdf.Page,
+    planned: List[dict],
+    start_x: float,
+    start_y: float,
+    dx: float,
+    dy: float,
+    right_anchor_old_w: Optional[float] = None,
+) -> None:
+    """Render planned rich-text segments sequentially along (dx, dy)."""
+    if not planned:
+        return
+
+    # Split planned segments into lines on '\n' so single-line and multi-line both align cleanly
+    lines: List[List[dict]] = [[]]
+    for seg in planned:
+        parts = seg["text"].split("\n")
+        for idx, part in enumerate(parts):
+            if idx > 0:
+                lines.append([])
+            if part == "":
+                continue
+            # Slice runs proportionally or re-split run texts for this line part
+            lines[-1].append({
+                "text": part,
+                "runs": seg["runs"] if len(parts) == 1 else _slice_runs_for_line(seg["runs"], parts, idx),
+                "size": seg["size"],
+                "rgb": seg["rgb"],
+                "underline": seg["underline"],
+                "strike": seg["strike"],
+            })
+
+    nx, ny = -dy, dx
+    line_x, line_y = start_x, start_y
+
+    for line_idx, line_segs in enumerate(lines):
+        if line_idx > 0:
+            line_h = max((s["size"] for s in line_segs), default=planned[0]["size"]) * 1.28
+            line_x += nx * line_h
+            line_y += ny * line_h
+
+        total_line_w = sum(
+            r["font"].text_length(r["text"], fontsize=seg["size"])
+            for seg in line_segs
+            for r in seg["runs"]
+        )
+        cur_x, cur_y = line_x, line_y
+        if right_anchor_old_w is not None and line_idx == 0:
+            shift = right_anchor_old_w - total_line_w
+            cur_x += dx * shift
+            cur_y += dy * shift
+
+        for seg in line_segs:
+            seg_w = _insert_runs_and_decorations(
+                page=page,
+                runs=seg["runs"],
+                start_x=cur_x,
+                start_y=cur_y,
+                dx=dx,
+                dy=dy,
+                size=seg["size"],
+                rgb=seg["rgb"],
+                underline=seg["underline"],
+                strike=seg["strike"],
+            )
+            cur_x += dx * seg_w
+            cur_y += dy * seg_w
+
+
+def _slice_runs_for_line(runs: List[dict], parts: List[str], target_idx: int) -> List[dict]:
+    """Slice run list corresponding to line index target_idx when text contained newlines."""
+    start_char = sum(len(parts[i]) + 1 for i in range(target_idx))
+    end_char = start_char + len(parts[target_idx])
+    out: List[dict] = []
+    pos = 0
+    for r in runs:
+        r_len = len(r["text"])
+        r_end = pos + r_len
+        ov_start = max(start_char, pos)
+        ov_end = min(end_char, r_end)
+        if ov_start < ov_end:
+            out.append({**r, "text": r["text"][ov_start - pos : ov_end - pos]})
+        pos = r_end
+    return out
+
+
 def _rects_intersect(a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]) -> bool:
     return not (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
 
@@ -558,6 +718,7 @@ class PdfSession:
         italic: Optional[bool] = None,
         underline: Optional[bool] = None,
         strike: Optional[bool] = None,
+        segments: Optional[List[dict]] = None,
     ) -> dict:
         return self._replace_span_text(
             page_num=page_num,
@@ -573,6 +734,7 @@ class PdfSession:
             italic=italic,
             underline=underline,
             strike=strike,
+            segments=segments,
         )
 
     def move_span(
@@ -606,6 +768,7 @@ class PdfSession:
         italic: Optional[bool] = None,
         underline: Optional[bool] = None,
         strike: Optional[bool] = None,
+        segments: Optional[List[dict]] = None,
     ) -> dict:
         with self.lock:
             doc = self.open_doc()
@@ -617,8 +780,11 @@ class PdfSession:
                     raise ValueError(f"Span '{span_id}' not found on page {page_num + 1}.")
 
                 old_text = target["text"]
-                resolved_text = old_text if new_text is None else new_text
-                is_move = new_text is None
+                is_move = new_text is None and not segments
+                if segments:
+                    resolved_text = "".join(str(seg.get("text") or "") for seg in segments)
+                else:
+                    resolved_text = old_text if new_text is None else new_text
 
                 orig_bold, orig_italic = infer_font_styles(target["font"], target["flags"])
                 orig_u, orig_s, dec_rects = _detect_span_decorations(page, target)
@@ -631,15 +797,29 @@ class PdfSession:
                 eff_u = orig_u if underline is None else bool(underline)
                 eff_s = orig_s if strike is None else bool(strike)
 
-                style_changed = (
-                    (font_choice and font_choice != "__original__")
-                    or abs(eff_size - float(target["size"])) >= 0.05
-                    or eff_hex != orig_hex.lower()
-                    or eff_bold != orig_bold
-                    or eff_italic != orig_italic
-                    or eff_u != orig_u
-                    or eff_s != orig_s
-                )
+                if segments:
+                    segs_in = segments
+                    style_changed = True
+                else:
+                    segs_in = [{
+                        "text": resolved_text,
+                        "font_choice": font_choice or "__original__",
+                        "size": eff_size,
+                        "color_hex": eff_hex,
+                        "bold": eff_bold,
+                        "italic": eff_italic,
+                        "underline": eff_u,
+                        "strike": eff_s,
+                    }]
+                    style_changed = (
+                        (font_choice and font_choice != "__original__")
+                        or abs(eff_size - float(target["size"])) >= 0.05
+                        or eff_hex != orig_hex.lower()
+                        or eff_bold != orig_bold
+                        or eff_italic != orig_italic
+                        or eff_u != orig_u
+                        or eff_s != orig_s
+                    )
 
                 if (
                     resolved_text == old_text
@@ -669,7 +849,7 @@ class PdfSession:
                     page, target["font"], target["text"], target["flags"]
                 )
 
-                runs: List[dict] = []
+                planned: List[dict] = []
                 font_report: dict = {
                     "exact_font_preserved": True,
                     "primary_font": primary_rf.pdf_name if primary_rf else strip_subset_prefix(target["font"]),
@@ -679,15 +859,19 @@ class PdfSession:
                     "fallback_font": None,
                 }
                 if resolved_text != "":
-                    runs, font_report = fm.plan_styled_runs(
+                    planned, font_report = _plan_segments(
+                        fm=fm,
                         page=page,
-                        primary_font=primary_rf,
+                        primary_rf=primary_rf,
                         orig_font_name=target["font"],
                         orig_flags=target["flags"],
-                        text=resolved_text,
-                        font_choice=font_choice or "__original__",
-                        target_bold=eff_bold,
-                        target_italic=eff_italic,
+                        segments_in=segs_in,
+                        default_size=eff_size,
+                        default_hex=eff_hex,
+                        default_bold=eff_bold,
+                        default_italic=eff_italic,
+                        default_underline=eff_u,
+                        default_strike=eff_s,
                     )
 
                 # Surgical per-character redaction removing ONLY the target span's glyphs
@@ -714,40 +898,27 @@ class PdfSession:
                         graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
                     )
 
-                # Insert text in resolved font, size, color, origin + delta, and rotation
-                if runs:
+                # Insert segments sequentially in resolved font, size, color, origin + delta, and rotation
+                if planned:
                     ox, oy = target["origin"]
                     ox += delta_x
                     oy += delta_y
                     dx, dy = target["dir"]
-                    rgb = _hex_to_rgb(eff_hex)
-
-                    total_new_w = sum(
-                        r["font"].text_length(r["text"], fontsize=eff_size) for r in runs
-                    )
-
+                    right_old_w: Optional[float] = None
                     if anchor == "right" and not is_move:
                         bx0, by0, bx1, by1 = target["bbox"]
                         corners = [(bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1)]
                         projs = [cx * dx + cy * dy for cx, cy in corners]
-                        old_w = max(projs) - min(projs)
-                        shift = old_w - total_new_w
-                        cur_x = ox + dx * shift
-                        cur_y = oy + dy * shift
-                    else:
-                        cur_x, cur_y = ox, oy
+                        right_old_w = max(projs) - min(projs)
 
-                    _insert_runs_and_decorations(
+                    _render_planned_segments(
                         page=page,
-                        runs=runs,
-                        start_x=cur_x,
-                        start_y=cur_y,
+                        planned=planned,
+                        start_x=ox,
+                        start_y=oy,
                         dx=dx,
                         dy=dy,
-                        size=eff_size,
-                        rgb=rgb,
-                        underline=eff_u,
-                        strike=eff_s,
+                        right_anchor_old_w=right_old_w,
                     )
 
                 new_bytes = doc.tobytes(garbage=2, deflate=True)
@@ -786,6 +957,7 @@ class PdfSession:
         italic: Optional[bool] = None,
         underline: Optional[bool] = None,
         strike: Optional[bool] = None,
+        segments: Optional[List[dict]] = None,
     ) -> dict:
         """Duplicate an existing span onto the same page preserving exact font and format."""
         with self.lock:
@@ -797,7 +969,6 @@ class PdfSession:
                 if target is None:
                     raise ValueError(f"Span '{span_id}' not found on page {page_num + 1}.")
 
-                dup_text = target["text"] if (override_text is None or override_text == "") else override_text
                 orig_bold, orig_italic = infer_font_styles(target["font"], target["flags"])
                 orig_u, orig_s, _ = _detect_span_decorations(page, target)
 
@@ -808,19 +979,43 @@ class PdfSession:
                 eff_u = orig_u if underline is None else bool(underline)
                 eff_s = orig_s if strike is None else bool(strike)
 
+                if segments:
+                    dup_text = "".join(str(seg.get("text") or "") for seg in segments)
+                    if not dup_text:
+                        dup_text = target["text"]
+                        segs_in = [{"text": dup_text, "font_choice": font_choice or "__original__"}]
+                    else:
+                        segs_in = segments
+                else:
+                    dup_text = target["text"] if (override_text is None or override_text == "") else override_text
+                    segs_in = [{
+                        "text": dup_text,
+                        "font_choice": font_choice or "__original__",
+                        "size": eff_size,
+                        "color_hex": eff_hex,
+                        "bold": eff_bold,
+                        "italic": eff_italic,
+                        "underline": eff_u,
+                        "strike": eff_s,
+                    }]
+
                 fm = PdfFontManager(doc)
                 primary_rf = fm.resolve_span_font(
                     page, target["font"], target["text"], target["flags"]
                 )
-                runs, font_report = fm.plan_styled_runs(
+                planned, font_report = _plan_segments(
+                    fm=fm,
                     page=page,
-                    primary_font=primary_rf,
+                    primary_rf=primary_rf,
                     orig_font_name=target["font"],
                     orig_flags=target["flags"],
-                    text=dup_text,
-                    font_choice=font_choice or "__original__",
-                    target_bold=eff_bold,
-                    target_italic=eff_italic,
+                    segments_in=segs_in,
+                    default_size=eff_size,
+                    default_hex=eff_hex,
+                    default_bold=eff_bold,
+                    default_italic=eff_italic,
+                    default_underline=eff_u,
+                    default_strike=eff_s,
                 )
 
                 ox, oy = target["origin"]
@@ -835,18 +1030,13 @@ class PdfSession:
                     new_ox = max(12.0, min(page_w - 24.0, ox - nx * step))
                     new_oy = max(12.0, min(page_h - 12.0, oy - ny * step))
 
-                rgb = _hex_to_rgb(eff_hex)
-                _insert_runs_and_decorations(
+                _render_planned_segments(
                     page=page,
-                    runs=runs,
+                    planned=planned,
                     start_x=new_ox,
                     start_y=new_oy,
                     dx=dx,
                     dy=dy,
-                    size=eff_size,
-                    rgb=rgb,
-                    underline=eff_u,
-                    strike=eff_s,
                 )
 
                 new_bytes = doc.tobytes(garbage=2, deflate=True)
@@ -890,9 +1080,11 @@ class PdfSession:
         strike: bool = False,
         source_page_num: Optional[int] = None,
         source_font_key: Optional[str] = None,
+        segments: Optional[List[dict]] = None,
     ) -> dict:
-        """Add brand-new text anywhere on a PDF page with chosen font and styling."""
-        if not text or not text.strip():
+        """Add brand-new text anywhere on a PDF page with chosen font and per-segment styling."""
+        resolved_text = "".join(str(s.get("text") or "") for s in segments) if segments else text
+        if not resolved_text or not resolved_text.strip():
             raise ValueError("Text cannot be empty.")
 
         with self.lock:
@@ -901,7 +1093,7 @@ class PdfSession:
                 page = doc[page_num]
                 fm = PdfFontManager(doc)
                 eff_size = max(4.0, min(144.0, float(size)))
-                rgb = _hex_to_rgb(color_hex or "#18181b")
+                eff_hex = color_hex or "#18181b"
 
                 primary_rf: Optional[ResolvedFont] = None
                 orig_font_name = "Helvetica"
@@ -915,7 +1107,6 @@ class PdfSession:
                         orig_font_name = primary_rf.pdf_name
                         orig_flags = primary_rf.flags
                 elif eff_choice == "__default__":
-                    # Default to the first embedded/std14 font on this page or doc, else Helvetica
                     page_fonts = page.get_fonts(full=True)
                     if page_fonts:
                         f0 = page_fonts[0]
@@ -927,15 +1118,34 @@ class PdfSession:
                     if eff_choice == "__default__":
                         eff_choice = "std:Helvetica"
 
-                runs, font_report = fm.plan_styled_runs(
+                segs_in = segments if segments else [{
+                    "text": resolved_text,
+                    "font_choice": eff_choice,
+                    "size": eff_size,
+                    "color_hex": eff_hex,
+                    "bold": bool(bold),
+                    "italic": bool(italic),
+                    "underline": bool(underline),
+                    "strike": bool(strike),
+                }]
+                # Replace '__default__' inside segments if any
+                for s in segs_in:
+                    if s.get("font_choice") == "__default__":
+                        s["font_choice"] = eff_choice
+
+                planned, font_report = _plan_segments(
+                    fm=fm,
                     page=page,
-                    primary_font=primary_rf,
+                    primary_rf=primary_rf,
                     orig_font_name=orig_font_name,
                     orig_flags=orig_flags,
-                    text=text,
-                    font_choice=eff_choice,
-                    target_bold=bool(bold),
-                    target_italic=bool(italic),
+                    segments_in=segs_in,
+                    default_size=eff_size,
+                    default_hex=eff_hex,
+                    default_bold=bool(bold),
+                    default_italic=bool(italic),
+                    default_underline=bool(underline),
+                    default_strike=bool(strike),
                 )
 
                 page_w = float(page.rect.width)
@@ -943,17 +1153,13 @@ class PdfSession:
                 ox = max(6.0, min(page_w - 12.0, float(x)))
                 oy = max(eff_size, min(page_h - 6.0, float(y)))
 
-                _insert_runs_and_decorations(
+                _render_planned_segments(
                     page=page,
-                    runs=runs,
+                    planned=planned,
                     start_x=ox,
                     start_y=oy,
                     dx=1.0,
                     dy=0.0,
-                    size=eff_size,
-                    rgb=rgb,
-                    underline=bool(underline),
-                    strike=bool(strike),
                 )
 
                 new_bytes = doc.tobytes(garbage=2, deflate=True)
@@ -964,7 +1170,7 @@ class PdfSession:
                 self.edit_history.append({
                     "page_num": page_num,
                     "old_text": "(Added text)",
-                    "new_text": text,
+                    "new_text": resolved_text,
                     "font": font_report["primary_font"],
                     "exact_font_preserved": font_report["exact_font_preserved"],
                     "moved": False,
@@ -973,7 +1179,7 @@ class PdfSession:
                 return {
                     "changed": True,
                     "new_origin": [round(ox, 3), round(oy, 3)],
-                    "new_text": text,
+                    "new_text": resolved_text,
                     "font_report": font_report,
                     "can_undo": len(self.undo_stack) > 0,
                     "can_redo": len(self.redo_stack) > 0,
