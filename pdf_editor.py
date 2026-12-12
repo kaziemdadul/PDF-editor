@@ -20,6 +20,7 @@ from font_engine import (
     SYSTEM_FONTS,
     PdfFontManager,
     ResolvedFont,
+    infer_font_styles,
     normalize_font_key,
     strip_subset_prefix,
 )
@@ -34,6 +35,183 @@ def _color_int_to_rgb(color_int: int) -> Tuple[float, float, float]:
 
 def _color_int_to_hex(color_int: int) -> str:
     return f"#{color_int & 0xFFFFFF:06x}"
+
+
+def _hex_to_color_int(hex_str: str) -> int:
+    clean = (hex_str or "").strip().lstrip("#")
+    if len(clean) == 3:
+        clean = "".join(c * 2 for c in clean)
+    if len(clean) != 6:
+        return 0
+    try:
+        return int(clean, 16)
+    except ValueError:
+        return 0
+
+
+def _hex_to_rgb(hex_str: str) -> Tuple[float, float, float]:
+    return _color_int_to_rgb(_hex_to_color_int(hex_str))
+
+
+def _detect_span_decorations(
+    page: pymupdf.Page,
+    span: dict,
+    drawings: Optional[List[dict]] = None,
+) -> Tuple[bool, bool, List[pymupdf.Rect]]:
+    """Detect underline / strikethrough single-segment lines belonging to a span."""
+    if drawings is None:
+        try:
+            drawings = page.get_drawings()
+        except Exception:
+            drawings = []
+
+    ox, oy = span["origin"]
+    dx, dy = span["dir"]
+    # Normal pointing 'down' relative to reading direction (y-down coords)
+    nx, ny = -dy, dx
+    size = max(4.0, float(span["size"]))
+
+    bx0, by0, bx1, by1 = span["bbox"]
+    corners = [(bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1)]
+    span_projs = [(cx - ox) * dx + (cy - oy) * dy for cx, cy in corners]
+    sp_min_t = min(span_projs)
+    sp_max_t = max(span_projs)
+    sp_len = max(2.0, sp_max_t - sp_min_t)
+
+    has_underline = False
+    has_strike = False
+    matched_rects: List[pymupdf.Rect] = []
+
+    for d in drawings:
+        items = d.get("items") or []
+        if len(items) != 1 or items[0][0] != "l":
+            continue
+        width = float(d.get("width") or 0.0)
+        if width <= 0.0 or width > max(2.5, size * 0.25):
+            continue
+        p1 = items[0][1]
+        p2 = items[0][2]
+        t1 = (p1.x - ox) * dx + (p1.y - oy) * dy
+        t2 = (p2.x - ox) * dx + (p2.y - oy) * dy
+        n1 = (p1.x - ox) * nx + (p1.y - oy) * ny
+        n2 = (p2.x - ox) * nx + (p2.y - oy) * ny
+
+        # Must be parallel to text baseline
+        if abs(n1 - n2) > max(1.5, size * 0.12):
+            continue
+        l_min_t = min(t1, t2)
+        l_max_t = max(t1, t2)
+        l_len = l_max_t - l_min_t
+        if l_len < sp_len * 0.45 or l_len > sp_len * 1.3 + 6.0:
+            continue
+        if l_min_t < sp_min_t - 5.0 or l_max_t > sp_max_t + 5.0:
+            continue
+
+        avg_n = (n1 + n2) / 2.0
+        is_u = (size * 0.04) <= avg_n <= (size * 0.32)
+        is_s = (-size * 0.45) <= avg_n <= (-size * 0.14)
+        if is_u or is_s:
+            if is_u:
+                has_underline = True
+            if is_s:
+                has_strike = True
+            pad = max(1.0, width)
+            r = pymupdf.Rect(
+                min(p1.x, p2.x) - pad,
+                min(p1.y, p2.y) - pad,
+                max(p1.x, p2.x) + pad,
+                max(p1.y, p2.y) + pad,
+            )
+            matched_rects.append(r)
+
+    return has_underline, has_strike, matched_rects
+
+
+def _insert_runs_and_decorations(
+    page: pymupdf.Page,
+    runs: List[dict],
+    start_x: float,
+    start_y: float,
+    dx: float,
+    dy: float,
+    size: float,
+    rgb: Tuple[float, float, float],
+    underline: bool = False,
+    strike: bool = False,
+) -> float:
+    """Insert planned font runs and optional underline/strikethrough lines. Returns total width."""
+    angle = math.degrees(math.atan2(-dy, dx))
+    is_rotated = abs(dx - 1.0) > 1e-4 or abs(dy) > 1e-4
+    cur_x, cur_y = start_x, start_y
+    total_w = 0.0
+    registered_fonts: Dict[str, str] = {}
+
+    for r in runs:
+        if r["builtin_name"]:
+            fname = r["builtin_name"]
+        else:
+            buf = r["font_buffer"]
+            fhash = hashlib.sha1(buf).hexdigest()[:10]
+            if fhash not in registered_fonts:
+                fname = f"EdF_{fhash}"
+                page.insert_font(fontname=fname, fontbuffer=buf)
+                registered_fonts[fhash] = fname
+            fname = registered_fonts[fhash]
+
+        pt = pymupdf.Point(cur_x, cur_y)
+        synth_bold = bool(r.get("synth_bold"))
+        synth_italic = bool(r.get("synth_italic"))
+
+        morph = None
+        if synth_italic and is_rotated:
+            morph = (pt, pymupdf.Matrix(1, 0, -0.21, 1, 0, 0) * pymupdf.Matrix(angle))
+        elif synth_italic:
+            morph = (pt, pymupdf.Matrix(1, 0, -0.21, 1, 0, 0))
+        elif is_rotated:
+            morph = (pt, pymupdf.Matrix(angle))
+
+        if synth_bold:
+            page.insert_text(
+                pt,
+                r["text"],
+                fontname=fname,
+                fontsize=size,
+                color=rgb,
+                fill=rgb,
+                render_mode=2,
+                border_width=0.035,
+                morph=morph,
+            )
+        else:
+            page.insert_text(
+                pt,
+                r["text"],
+                fontname=fname,
+                fontsize=size,
+                color=rgb,
+                morph=morph,
+            )
+
+        run_w = r["font"].text_length(r["text"], fontsize=size)
+        cur_x += dx * run_w
+        cur_y += dy * run_w
+        total_w += run_w
+
+    if total_w > 0.2 and (underline or strike):
+        nx, ny = -dy, dx
+        line_w = max(0.6, size * 0.065)
+        if underline:
+            u_off = size * 0.14
+            p1 = pymupdf.Point(start_x + nx * u_off, start_y + ny * u_off)
+            p2 = pymupdf.Point(start_x + dx * total_w + nx * u_off, start_y + dy * total_w + ny * u_off)
+            page.draw_line(p1, p2, color=rgb, width=line_w)
+        if strike:
+            s_off = -size * 0.28
+            p1 = pymupdf.Point(start_x + nx * s_off, start_y + ny * s_off)
+            p2 = pymupdf.Point(start_x + dx * total_w + nx * s_off, start_y + dy * total_w + ny * s_off)
+            page.draw_line(p1, p2, color=rgb, width=line_w)
+
+    return total_w
 
 
 def _rects_intersect(a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]) -> bool:
@@ -241,10 +419,32 @@ class PdfSession:
             page = doc[page_num]
             fm = PdfFontManager(doc)
             raw_spans = _extract_raw_spans(page)
+            try:
+                drawings = page.get_drawings()
+            except Exception:
+                drawings = []
 
             # Collect resolved font metadata per unique (font_name, flags) or xref
             fonts_meta: Dict[str, dict] = {}
             spans_out: List[dict] = []
+
+            # Also gather all fonts across the document so font picker can offer them
+            doc_fonts_map: Dict[str, dict] = {}
+            for p_idx in range(len(doc)):
+                for f_info in doc[p_idx].get_fonts(full=True):
+                    f_xref, _ext, _ftype, f_base, _ref, _enc, _ = f_info
+                    fk = f"xref_{f_xref}"
+                    if fk in doc_fonts_map:
+                        continue
+                    rf_doc = fm.get_resolved_font(f_xref, f_base, 0)
+                    clean_fn = rf_doc.pdf_name if rf_doc else strip_subset_prefix(f_base).replace("#20", " ")
+                    if not clean_fn:
+                        continue
+                    doc_fonts_map[fk] = {
+                        "font_key": fk,
+                        "name": clean_fn,
+                        "is_standard14": bool(rf_doc.is_standard14) if rf_doc else False,
+                    }
 
             for sp in raw_spans:
                 rf: Optional[ResolvedFont] = None
@@ -257,15 +457,14 @@ class PdfSession:
                 font_key = f"xref_{rf.xref}" if rf else f"name_{sp['font']}_{sp['flags']}"
 
                 if font_key not in fonts_meta:
-                    is_bold = bool(sp["flags"] & 16)
-                    is_italic = bool(sp["flags"] & 2)
+                    is_bold_f, is_italic_f = infer_font_styles(sp["font"], sp["flags"])
                     is_serif = bool(sp["flags"] & 4)
                     is_mono = bool(sp["flags"] & 8)
                     try:
                         sys_match = SYSTEM_FONTS.find_match(
                             sp["font"],
-                            is_bold=is_bold,
-                            is_italic=is_italic,
+                            is_bold=is_bold_f,
+                            is_italic=is_italic_f,
                             is_serif=is_serif,
                             is_mono=is_mono,
                         )
@@ -279,7 +478,6 @@ class PdfSession:
                         )
                         cps = sorted(rf.available_codepoints)
                         if rf.is_standard14 and rf.pymupdf_font is not None:
-                            # Standard 14 supports basic Latin/WinAnsi
                             cps = [cp for cp in range(32, 256) if rf.pymupdf_font.has_glyph(cp)]
                         fonts_meta[font_key] = {
                             "font_key": font_key,
@@ -305,6 +503,8 @@ class PdfSession:
 
                 dx, dy = sp["dir"]
                 angle = math.degrees(math.atan2(-dy, dx))
+                sp_bold, sp_italic = infer_font_styles(sp["font"], sp["flags"])
+                has_u, has_s, _ = _detect_span_decorations(page, sp, drawings)
                 spans_out.append({
                     "id": sp["id"],
                     "text": sp["text"],
@@ -314,11 +514,25 @@ class PdfSession:
                     "color_hex": _color_int_to_hex(sp["color"]),
                     "color_int": sp["color"],
                     "flags": sp["flags"],
+                    "is_bold": sp_bold,
+                    "is_italic": sp_italic,
+                    "underline": has_u,
+                    "strike": has_s,
                     "origin": [round(sp["origin"][0], 3), round(sp["origin"][1], 3)],
                     "bbox": [round(v, 3) for v in sp["bbox"]],
                     "dir": [round(dx, 5), round(dy, 5)],
                     "angle": round(angle, 2),
                 })
+
+            # Deduplicate doc_fonts by display name while keeping first valid font_key
+            seen_doc_names: set = set()
+            doc_fonts_list: List[dict] = []
+            for df in doc_fonts_map.values():
+                nk = normalize_font_key(df["name"])
+                if nk and nk not in seen_doc_names:
+                    seen_doc_names.add(nk)
+                    doc_fonts_list.append(df)
+            doc_fonts_list.sort(key=lambda item: item["name"].lower())
 
             return {
                 "page_num": page_num,
@@ -326,6 +540,7 @@ class PdfSession:
                 "height": float(page.rect.height),
                 "spans": spans_out,
                 "fonts": fonts_meta,
+                "doc_fonts": doc_fonts_list,
             }
         finally:
             doc.close()
@@ -336,6 +551,13 @@ class PdfSession:
         span_id: str,
         new_text: str,
         anchor: str = "left",
+        font_choice: str = "__original__",
+        size: Optional[float] = None,
+        color_hex: Optional[str] = None,
+        bold: Optional[bool] = None,
+        italic: Optional[bool] = None,
+        underline: Optional[bool] = None,
+        strike: Optional[bool] = None,
     ) -> dict:
         return self._replace_span_text(
             page_num=page_num,
@@ -344,6 +566,13 @@ class PdfSession:
             anchor=anchor,
             delta_x=0.0,
             delta_y=0.0,
+            font_choice=font_choice,
+            size=size,
+            color_hex=color_hex,
+            bold=bold,
+            italic=italic,
+            underline=underline,
+            strike=strike,
         )
 
     def move_span(
@@ -370,6 +599,13 @@ class PdfSession:
         anchor: str,
         delta_x: float,
         delta_y: float,
+        font_choice: str = "__original__",
+        size: Optional[float] = None,
+        color_hex: Optional[str] = None,
+        bold: Optional[bool] = None,
+        italic: Optional[bool] = None,
+        underline: Optional[bool] = None,
+        strike: Optional[bool] = None,
     ) -> dict:
         with self.lock:
             doc = self.open_doc()
@@ -383,7 +619,34 @@ class PdfSession:
                 old_text = target["text"]
                 resolved_text = old_text if new_text is None else new_text
                 is_move = new_text is None
-                if resolved_text == old_text and abs(delta_x) < 0.05 and abs(delta_y) < 0.05:
+
+                orig_bold, orig_italic = infer_font_styles(target["font"], target["flags"])
+                orig_u, orig_s, dec_rects = _detect_span_decorations(page, target)
+
+                eff_size = float(target["size"]) if size is None else max(4.0, min(144.0, float(size)))
+                orig_hex = _color_int_to_hex(target["color"])
+                eff_hex = orig_hex if not color_hex else color_hex.lower()
+                eff_bold = orig_bold if bold is None else bool(bold)
+                eff_italic = orig_italic if italic is None else bool(italic)
+                eff_u = orig_u if underline is None else bool(underline)
+                eff_s = orig_s if strike is None else bool(strike)
+
+                style_changed = (
+                    (font_choice and font_choice != "__original__")
+                    or abs(eff_size - float(target["size"])) >= 0.05
+                    or eff_hex != orig_hex.lower()
+                    or eff_bold != orig_bold
+                    or eff_italic != orig_italic
+                    or eff_u != orig_u
+                    or eff_s != orig_s
+                )
+
+                if (
+                    resolved_text == old_text
+                    and not style_changed
+                    and abs(delta_x) < 0.05
+                    and abs(delta_y) < 0.05
+                ):
                     return {
                         "changed": False,
                         "font_report": {
@@ -416,12 +679,15 @@ class PdfSession:
                     "fallback_font": None,
                 }
                 if resolved_text != "":
-                    runs, font_report = fm.plan_text_runs(
+                    runs, font_report = fm.plan_styled_runs(
                         page=page,
                         primary_font=primary_rf,
-                        font_name=target["font"],
-                        span_flags=target["flags"],
+                        orig_font_name=target["font"],
+                        orig_flags=target["flags"],
                         text=resolved_text,
+                        font_choice=font_choice or "__original__",
+                        target_bold=eff_bold,
+                        target_italic=eff_italic,
                     )
 
                 # Surgical per-character redaction removing ONLY the target span's glyphs
@@ -438,19 +704,26 @@ class PdfSession:
                         graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
                     )
 
-                # Insert text in exact font, size, color, origin + delta, and rotation
+                # Surgically remove previous underline/strikethrough strokes belonging to this span
+                if dec_rects:
+                    for dr in dec_rects:
+                        page.add_redact_annot(dr, fill=False)
+                    page.apply_redactions(
+                        text=pymupdf.PDF_REDACT_TEXT_NONE,
+                        images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                        graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
+                    )
+
+                # Insert text in resolved font, size, color, origin + delta, and rotation
                 if runs:
                     ox, oy = target["origin"]
                     ox += delta_x
                     oy += delta_y
                     dx, dy = target["dir"]
-                    size = target["size"]
-                    rgb = _color_int_to_rgb(target["color"])
-                    angle = math.degrees(math.atan2(-dy, dx))
-                    is_rotated = abs(dx - 1.0) > 1e-4 or abs(dy) > 1e-4
+                    rgb = _hex_to_rgb(eff_hex)
 
                     total_new_w = sum(
-                        r["font"].text_length(r["text"], fontsize=size) for r in runs
+                        r["font"].text_length(r["text"], fontsize=eff_size) for r in runs
                     )
 
                     if anchor == "right" and not is_move:
@@ -464,32 +737,18 @@ class PdfSession:
                     else:
                         cur_x, cur_y = ox, oy
 
-                    registered_fonts: Dict[str, str] = {}
-                    for r in runs:
-                        if r["builtin_name"]:
-                            fname = r["builtin_name"]
-                        else:
-                            buf = r["font_buffer"]
-                            fhash = hashlib.sha1(buf).hexdigest()[:10]
-                            if fhash not in registered_fonts:
-                                fname = f"EdF_{fhash}"
-                                page.insert_font(fontname=fname, fontbuffer=buf)
-                                registered_fonts[fhash] = fname
-                            fname = registered_fonts[fhash]
-
-                        pt = pymupdf.Point(cur_x, cur_y)
-                        morph = (pt, pymupdf.Matrix(angle)) if is_rotated else None
-                        page.insert_text(
-                            pt,
-                            r["text"],
-                            fontname=fname,
-                            fontsize=size,
-                            color=rgb,
-                            morph=morph,
-                        )
-                        run_w = r["font"].text_length(r["text"], fontsize=size)
-                        cur_x += dx * run_w
-                        cur_y += dy * run_w
+                    _insert_runs_and_decorations(
+                        page=page,
+                        runs=runs,
+                        start_x=cur_x,
+                        start_y=cur_y,
+                        dx=dx,
+                        dy=dy,
+                        size=eff_size,
+                        rgb=rgb,
+                        underline=eff_u,
+                        strike=eff_s,
+                    )
 
                 new_bytes = doc.tobytes(garbage=2, deflate=True)
                 self.undo_stack.append(self.pdf_bytes)
@@ -507,6 +766,214 @@ class PdfSession:
                 DOC_STORE.persist(self)
                 return {
                     "changed": True,
+                    "font_report": font_report,
+                    "can_undo": len(self.undo_stack) > 0,
+                    "can_redo": len(self.redo_stack) > 0,
+                    "edit_count": len(self.edit_history),
+                }
+            finally:
+                doc.close()
+
+    def duplicate_span(
+        self,
+        page_num: int,
+        span_id: str,
+        override_text: Optional[str] = None,
+        font_choice: str = "__original__",
+        size: Optional[float] = None,
+        color_hex: Optional[str] = None,
+        bold: Optional[bool] = None,
+        italic: Optional[bool] = None,
+        underline: Optional[bool] = None,
+        strike: Optional[bool] = None,
+    ) -> dict:
+        """Duplicate an existing span onto the same page preserving exact font and format."""
+        with self.lock:
+            doc = self.open_doc()
+            try:
+                page = doc[page_num]
+                raw_spans = _extract_raw_spans(page)
+                target = next((s for s in raw_spans if s["id"] == span_id), None)
+                if target is None:
+                    raise ValueError(f"Span '{span_id}' not found on page {page_num + 1}.")
+
+                dup_text = target["text"] if (override_text is None or override_text == "") else override_text
+                orig_bold, orig_italic = infer_font_styles(target["font"], target["flags"])
+                orig_u, orig_s, _ = _detect_span_decorations(page, target)
+
+                eff_size = float(target["size"]) if size is None else max(4.0, min(144.0, float(size)))
+                eff_hex = _color_int_to_hex(target["color"]) if not color_hex else color_hex
+                eff_bold = orig_bold if bold is None else bool(bold)
+                eff_italic = orig_italic if italic is None else bool(italic)
+                eff_u = orig_u if underline is None else bool(underline)
+                eff_s = orig_s if strike is None else bool(strike)
+
+                fm = PdfFontManager(doc)
+                primary_rf = fm.resolve_span_font(
+                    page, target["font"], target["text"], target["flags"]
+                )
+                runs, font_report = fm.plan_styled_runs(
+                    page=page,
+                    primary_font=primary_rf,
+                    orig_font_name=target["font"],
+                    orig_flags=target["flags"],
+                    text=dup_text,
+                    font_choice=font_choice or "__original__",
+                    target_bold=eff_bold,
+                    target_italic=eff_italic,
+                )
+
+                ox, oy = target["origin"]
+                dx, dy = target["dir"]
+                nx, ny = -dy, dx
+                step = max(12.0, eff_size * 1.35)
+                new_ox = ox + nx * step
+                new_oy = oy + ny * step
+                page_w = float(page.rect.width)
+                page_h = float(page.rect.height)
+                if new_oy > page_h - 12 or new_oy < 12 or new_ox > page_w - 12 or new_ox < 12:
+                    new_ox = max(12.0, min(page_w - 24.0, ox - nx * step))
+                    new_oy = max(12.0, min(page_h - 12.0, oy - ny * step))
+
+                rgb = _hex_to_rgb(eff_hex)
+                _insert_runs_and_decorations(
+                    page=page,
+                    runs=runs,
+                    start_x=new_ox,
+                    start_y=new_oy,
+                    dx=dx,
+                    dy=dy,
+                    size=eff_size,
+                    rgb=rgb,
+                    underline=eff_u,
+                    strike=eff_s,
+                )
+
+                new_bytes = doc.tobytes(garbage=2, deflate=True)
+                self.undo_stack.append(self.pdf_bytes)
+                self.redo_stack.clear()
+                self.redo_history.clear()
+                self.pdf_bytes = new_bytes
+                self.edit_history.append({
+                    "page_num": page_num,
+                    "old_text": f'Copied "{target["text"]}"',
+                    "new_text": dup_text,
+                    "font": font_report["primary_font"],
+                    "exact_font_preserved": font_report["exact_font_preserved"],
+                    "moved": False,
+                })
+                DOC_STORE.persist(self)
+                return {
+                    "changed": True,
+                    "new_origin": [round(new_ox, 3), round(new_oy, 3)],
+                    "new_text": dup_text,
+                    "font_report": font_report,
+                    "can_undo": len(self.undo_stack) > 0,
+                    "can_redo": len(self.redo_stack) > 0,
+                    "edit_count": len(self.edit_history),
+                }
+            finally:
+                doc.close()
+
+    def add_text(
+        self,
+        page_num: int,
+        text: str,
+        x: float,
+        y: float,
+        font_choice: str = "__default__",
+        size: float = 12.0,
+        color_hex: str = "#18181b",
+        bold: bool = False,
+        italic: bool = False,
+        underline: bool = False,
+        strike: bool = False,
+        source_page_num: Optional[int] = None,
+        source_font_key: Optional[str] = None,
+    ) -> dict:
+        """Add brand-new text anywhere on a PDF page with chosen font and styling."""
+        if not text or not text.strip():
+            raise ValueError("Text cannot be empty.")
+
+        with self.lock:
+            doc = self.open_doc()
+            try:
+                page = doc[page_num]
+                fm = PdfFontManager(doc)
+                eff_size = max(4.0, min(144.0, float(size)))
+                rgb = _hex_to_rgb(color_hex or "#18181b")
+
+                primary_rf: Optional[ResolvedFont] = None
+                orig_font_name = "Helvetica"
+                orig_flags = 0
+                eff_choice = font_choice or "__default__"
+
+                if source_font_key and eff_choice == "__original__":
+                    src_p = doc[source_page_num] if (source_page_num is not None and 0 <= source_page_num < len(doc)) else page
+                    primary_rf = fm.resolve_font_by_key(src_p, source_font_key)
+                    if primary_rf:
+                        orig_font_name = primary_rf.pdf_name
+                        orig_flags = primary_rf.flags
+                elif eff_choice == "__default__":
+                    # Default to the first embedded/std14 font on this page or doc, else Helvetica
+                    page_fonts = page.get_fonts(full=True)
+                    if page_fonts:
+                        f0 = page_fonts[0]
+                        primary_rf = fm.get_resolved_font(f0[0], f0[3], 0)
+                        if primary_rf:
+                            eff_choice = "__original__"
+                            orig_font_name = primary_rf.pdf_name
+                            orig_flags = primary_rf.flags
+                    if eff_choice == "__default__":
+                        eff_choice = "std:Helvetica"
+
+                runs, font_report = fm.plan_styled_runs(
+                    page=page,
+                    primary_font=primary_rf,
+                    orig_font_name=orig_font_name,
+                    orig_flags=orig_flags,
+                    text=text,
+                    font_choice=eff_choice,
+                    target_bold=bool(bold),
+                    target_italic=bool(italic),
+                )
+
+                page_w = float(page.rect.width)
+                page_h = float(page.rect.height)
+                ox = max(6.0, min(page_w - 12.0, float(x)))
+                oy = max(eff_size, min(page_h - 6.0, float(y)))
+
+                _insert_runs_and_decorations(
+                    page=page,
+                    runs=runs,
+                    start_x=ox,
+                    start_y=oy,
+                    dx=1.0,
+                    dy=0.0,
+                    size=eff_size,
+                    rgb=rgb,
+                    underline=bool(underline),
+                    strike=bool(strike),
+                )
+
+                new_bytes = doc.tobytes(garbage=2, deflate=True)
+                self.undo_stack.append(self.pdf_bytes)
+                self.redo_stack.clear()
+                self.redo_history.clear()
+                self.pdf_bytes = new_bytes
+                self.edit_history.append({
+                    "page_num": page_num,
+                    "old_text": "(Added text)",
+                    "new_text": text,
+                    "font": font_report["primary_font"],
+                    "exact_font_preserved": font_report["exact_font_preserved"],
+                    "moved": False,
+                })
+                DOC_STORE.persist(self)
+                return {
+                    "changed": True,
+                    "new_origin": [round(ox, 3), round(oy, 3)],
+                    "new_text": text,
                     "font_report": font_report,
                     "can_undo": len(self.undo_stack) > 0,
                     "can_redo": len(self.redo_stack) > 0,

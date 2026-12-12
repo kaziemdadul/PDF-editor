@@ -4,14 +4,30 @@
     docInfo: null,
     pageNum: 0,
     zoom: 1.25,
-    pageData: null,       // { width, height, spans, fonts }
+    pageData: null,       // { width, height, spans, fonts, doc_fonts }
     selectedSpan: null,
     moveMode: false,
+    addMode: false,
+    addTargetPos: null,   // { x, y } in PDF pts when placing new text
     moveSelectedId: null,
     anchor: "left",
     busy: false,
+    allowUnload: false,
     editLog: [],          // [{ oldText, newText, font }]
     redoLog: [],
+    standardFonts: ["Helvetica", "Times New Roman", "Courier"],
+    systemFamilies: [],
+    fontsLoaded: false,
+    copiedFormat: null,   // { text, fontChoice, fontName, fontKey, sourcePageNum, size, colorHex, bold, italic, underline, strike }
+    editorFormat: {
+      fontChoice: "__original__",
+      size: 12,
+      colorHex: "#18181b",
+      bold: false,
+      italic: false,
+      underline: false,
+      strike: false,
+    },
   };
 
   // DOM refs
@@ -35,6 +51,7 @@
   const chkShowBoxes = $("chkShowBoxes");
   const chkShowBoxesWrap = $("chkShowBoxesWrap");
   const btnMoveMode = $("btnMoveMode");
+  const btnAddMode = $("btnAddMode");
   const btnDownload = $("btnDownload");
   const btnMobileMenu = $("btnMobileMenu");
   const btnCloseMobileMenu = $("btnCloseMobileMenu");
@@ -56,14 +73,25 @@
   const pageImage = $("pageImage");
   const spanLayer = $("spanLayer");
   const snapLayer = $("snapLayer");
+  const addCursorMarker = $("addCursorMarker");
 
   const inlinePopover = $("inlinePopover");
   const inlineDragHandle = $("inlineDragHandle");
+  const inlineLockDot = $("inlineLockDot");
   const inlineFontLabel = $("inlineFontLabel");
   const inlineInput = $("inlineInput");
   const inlineSubsetStatus = $("inlineSubsetStatus");
   const btnInlineApply = $("btnInlineApply");
   const btnInlineCancel = $("btnInlineCancel");
+  const btnInlineCopy = $("btnInlineCopy");
+  const btnInlineDelete = $("btnInlineDelete");
+  const inlineFontSelect = $("inlineFontSelect");
+  const inlineSizeInput = $("inlineSizeInput");
+  const inlineColorInput = $("inlineColorInput");
+  const btnInlineBold = $("btnInlineBold");
+  const btnInlineItalic = $("btnInlineItalic");
+  const btnInlineUnderline = $("btnInlineUnderline");
+  const btnInlineStrike = $("btnInlineStrike");
 
   const docSummaryPanel = $("docSummaryPanel");
   const spanPanel = $("spanPanel");
@@ -73,6 +101,10 @@
   const recentEditsWrap = $("recentEditsWrap");
   const recentEditsList = $("recentEditsList");
   const moveModeBanner = $("moveModeBanner");
+  const addModeBanner = $("addModeBanner");
+  const copiedFormatBanner = $("copiedFormatBanner");
+  const copiedFormatMeta = $("copiedFormatMeta");
+  const copiedFormatText = $("copiedFormatText");
   const editTipBox = $("editTipBox");
 
   const inspFontName = $("inspFontName");
@@ -83,15 +115,74 @@
   const inspTextarea = $("inspTextarea");
   const inspSubsetLive = $("inspSubsetLive");
   const inspOriginalText = $("inspOriginalText");
+  const inspFontSelect = $("inspFontSelect");
+  const inspSizeInput = $("inspSizeInput");
+  const inspColorInput = $("inspColorInput");
+  const btnInspBold = $("btnInspBold");
+  const btnInspItalic = $("btnInspItalic");
+  const btnInspUnderline = $("btnInspUnderline");
+  const btnInspStrike = $("btnInspStrike");
   const btnAnchorLeft = $("btnAnchorLeft");
   const btnAnchorRight = $("btnAnchorRight");
   const btnInspApply = $("btnInspApply");
+  const btnInspCopy = $("btnInspCopy");
   const btnInspDelete = $("btnInspDelete");
   const btnDeselect = $("btnDeselect");
 
   const toastEl = $("toast");
+  const confirmModal = $("confirmModal");
+  const confirmTitle = $("confirmTitle");
+  const confirmMessage = $("confirmMessage");
+  const confirmDocName = $("confirmDocName");
+  const confirmDocEdits = $("confirmDocEdits");
+  const btnConfirmCancel = $("btnConfirmCancel");
+  const btnConfirmProceed = $("btnConfirmProceed");
+  let confirmCallback = null;
   let toastTimer = null;
   let dragDepth = 0;
+
+  function closeConfirmModal() {
+    confirmModal.hidden = true;
+    confirmCallback = null;
+  }
+
+  function openConfirmModal({ title, message, confirmLabel, onConfirm }) {
+    confirmTitle.textContent = title || "Leave current PDF?";
+    confirmMessage.textContent =
+      message || "You have an open PDF document. Unsaved edits will be lost.";
+    btnConfirmProceed.textContent = confirmLabel || "Continue";
+    const info = state.docInfo;
+    confirmDocName.textContent = info ? info.filename : "Open PDF";
+    const edits = info ? Number(info.edit_count || 0) : 0;
+    confirmDocEdits.textContent = `${edits} edit${edits === 1 ? "" : "s"}`;
+    confirmCallback = onConfirm;
+    confirmModal.hidden = false;
+    btnConfirmCancel.focus();
+  }
+
+  btnConfirmCancel.addEventListener("click", closeConfirmModal);
+  btnConfirmProceed.addEventListener("click", () => {
+    const cb = confirmCallback;
+    closeConfirmModal();
+    if (cb) cb();
+  });
+  confirmModal.addEventListener("click", (e) => {
+    if (e.target === confirmModal) closeConfirmModal();
+  });
+
+  function openPdfWithConfirm(file) {
+    if (!file) return;
+    if (!state.docId) {
+      openPdfFile(file);
+      return;
+    }
+    openConfirmModal({
+      title: "Open a new PDF?",
+      message: `Opening "${file.name}" will replace your current PDF session. Download your edited PDF first if you want to keep changes.`,
+      confirmLabel: "Open New PDF",
+      onConfirm: () => openPdfFile(file),
+    });
+  }
 
   function showToast(msg, kind = "info", duration = 3500) {
     toastEl.textContent = msg;
@@ -169,6 +260,9 @@
     state.selectedSpan = null;
     state.editLog = [];
     state.redoLog = [];
+    setMoveMode(false);
+    setAddMode(false);
+    ensureSystemFontsLoaded();
 
     dropScreen.hidden = true;
     editorShell.hidden = false;
@@ -280,6 +374,10 @@
       attachSpanMoveHandlers(box, sp);
 
       box.addEventListener("click", (e) => {
+        if (state.addMode) {
+          // Let click bubble up to pageStage Add Text handler
+          return;
+        }
         e.stopPropagation();
         if (state.moveMode) {
           selectSpanForMove(sp.id);
@@ -291,6 +389,7 @@
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           e.stopPropagation();
+          if (state.addMode) return;
           if (state.moveMode) {
             selectSpanForMove(sp.id);
           } else {
@@ -302,14 +401,145 @@
     }
   }
 
+  async function ensureSystemFontsLoaded() {
+    if (state.fontsLoaded) return;
+    try {
+      const data = await apiJson("/api/fonts");
+      state.standardFonts = data.standard_fonts || state.standardFonts;
+      state.systemFamilies = data.system_families || [];
+      state.fontsLoaded = true;
+    } catch (_err) {
+      // Non-fatal: fallback to standard fonts
+    }
+  }
+
+  function populateFontSelects(originalLabel = null) {
+    const targets = [inlineFontSelect, inspFontSelect];
+    const docFonts = (state.pageData && state.pageData.doc_fonts) || [];
+
+    for (const sel of targets) {
+      sel.textContent = "";
+
+      if (originalLabel) {
+        const grpOrig = document.createElement("optgroup");
+        grpOrig.label = "PDF Original (Locked)";
+        const optOrig = document.createElement("option");
+        optOrig.value = "__original__";
+        optOrig.textContent = `Original: ${originalLabel}`;
+        grpOrig.appendChild(optOrig);
+        sel.appendChild(grpOrig);
+      }
+
+      if (docFonts.length > 0) {
+        const grpDoc = document.createElement("optgroup");
+        grpDoc.label = "Document Fonts";
+        for (const df of docFonts) {
+          const opt = document.createElement("option");
+          opt.value = `doc:${df.font_key}`;
+          opt.textContent = df.name;
+          grpDoc.appendChild(opt);
+        }
+        sel.appendChild(grpDoc);
+      }
+
+      const grpStd = document.createElement("optgroup");
+      grpStd.label = "Standard PDF Fonts";
+      for (const sf of state.standardFonts) {
+        const opt = document.createElement("option");
+        opt.value = `std:${sf}`;
+        opt.textContent = sf;
+        grpStd.appendChild(opt);
+      }
+      sel.appendChild(grpStd);
+
+      if (state.systemFamilies.length > 0) {
+        const grpSys = document.createElement("optgroup");
+        grpSys.label = "System Fonts";
+        for (const fam of state.systemFamilies) {
+          const opt = document.createElement("option");
+          opt.value = `sys:${fam}`;
+          opt.textContent = fam;
+          grpSys.appendChild(opt);
+        }
+        sel.appendChild(grpSys);
+      }
+    }
+  }
+
+  function getSelectedFontDisplayName() {
+    const opt = inlineFontSelect.options[inlineFontSelect.selectedIndex];
+    return opt ? opt.textContent : "Font";
+  }
+
+  function syncFormatUI() {
+    const fmt = state.editorFormat;
+    inlineFontSelect.value = fmt.fontChoice;
+    inspFontSelect.value = fmt.fontChoice;
+    inlineSizeInput.value = String(fmt.size);
+    inspSizeInput.value = String(fmt.size);
+    inlineColorInput.value = fmt.colorHex;
+    inspColorInput.value = fmt.colorHex;
+
+    const pairs = [
+      [btnInlineBold, btnInspBold, fmt.bold],
+      [btnInlineItalic, btnInspItalic, fmt.italic],
+      [btnInlineUnderline, btnInspUnderline, fmt.underline],
+      [btnInlineStrike, btnInspStrike, fmt.strike],
+    ];
+    for (const [b1, b2, active] of pairs) {
+      b1.classList.toggle("active", active);
+      b2.classList.toggle("active", active);
+      b1.setAttribute("aria-pressed", String(active));
+      b2.setAttribute("aria-pressed", String(active));
+    }
+
+    // Live style preview inside the text edit box
+    const decor = [fmt.underline ? "underline" : "", fmt.strike ? "line-through" : ""]
+      .filter(Boolean)
+      .join(" ") || "none";
+    const fontLabel = getSelectedFontDisplayName().replace(/^Original:\s*/i, "");
+    let previewFamily = "inherit";
+    if (/courier|consola|mono/i.test(fontLabel)) {
+      previewFamily = "var(--mono)";
+    } else if (/times|georgia|cambria|garamond|serif/i.test(fontLabel)) {
+      previewFamily = `"${fontLabel.split(/[-,]/)[0].trim()}", Georgia, serif`;
+    } else if (fmt.fontChoice !== "__original__") {
+      previewFamily = `"${fontLabel.split(/[-,]/)[0].trim()}", var(--sans)`;
+    }
+
+    for (const ta of [inlineInput, inspTextarea]) {
+      ta.style.fontWeight = fmt.bold ? "700" : "400";
+      ta.style.fontStyle = fmt.italic ? "italic" : "normal";
+      ta.style.textDecoration = decor;
+      ta.style.color = fmt.colorHex;
+      ta.style.fontFamily = previewFamily;
+    }
+
+    checkLiveSubset(inlineInput.value);
+  }
+
+  function updateCopiedBanner() {
+    const cf = state.copiedFormat;
+    if (!cf) {
+      copiedFormatBanner.hidden = true;
+      return;
+    }
+    copiedFormatBanner.hidden = false;
+    copiedFormatMeta.textContent = `${cf.fontName} · ${cf.size}pt`;
+    copiedFormatText.textContent = cf.text;
+  }
+
   function setMoveMode(enabled) {
     state.moveMode = Boolean(enabled);
+    if (state.moveMode && state.addMode) {
+      setAddMode(false);
+    }
     state.moveSelectedId = null;
     btnMoveMode.classList.toggle("is-active", state.moveMode);
     btnMoveMode.setAttribute("aria-pressed", String(state.moveMode));
     document.body.classList.toggle("move-mode", state.moveMode);
     moveModeBanner.hidden = !state.moveMode;
-    editTipBox.hidden = state.moveMode;
+    editTipBox.hidden = state.moveMode || state.addMode;
 
     if (state.moveMode) {
       deselectSpan();
@@ -318,6 +548,30 @@
       clearSnapGuides();
     }
     renderSpanOverlay();
+  }
+
+  function setAddMode(enabled) {
+    state.addMode = Boolean(enabled);
+    if (state.addMode && state.moveMode) {
+      setMoveMode(false);
+    }
+    btnAddMode.classList.toggle("is-active", state.addMode);
+    btnAddMode.setAttribute("aria-pressed", String(state.addMode));
+    document.body.classList.toggle("add-mode", state.addMode);
+    addModeBanner.hidden = !state.addMode;
+    editTipBox.hidden = state.moveMode || state.addMode;
+
+    if (state.addMode) {
+      deselectSpan();
+      ensureSystemFontsLoaded();
+      showToast("Add Text Mode ON — click anywhere on the page", "info", 2400);
+    } else {
+      state.addTargetPos = null;
+      addCursorMarker.hidden = true;
+      if (!state.selectedSpan) {
+        inlinePopover.hidden = true;
+      }
+    }
   }
 
   function selectSpanForMove(spanId) {
@@ -671,6 +925,8 @@
   }
 
   function selectSpan(sp) {
+    state.addTargetPos = null;
+    addCursorMarker.hidden = true;
     state.selectedSpan = sp;
     state.anchor = "left";
     updateAnchorButtons();
@@ -680,10 +936,11 @@
     }
 
     const fontMeta = (state.pageData && state.pageData.fonts[sp.font_key]) || null;
+    const origLabel = (fontMeta && fontMeta.name) || sp.font || "Unknown Font";
 
     docSummaryPanel.hidden = true;
     spanPanel.hidden = false;
-    inspFontName.textContent = (fontMeta && fontMeta.name) || sp.font || "Unknown Font";
+    inspFontName.textContent = origLabel;
     inspFontSize.textContent = `${sp.size} pt`;
     inspColorSwatch.style.background = sp.color_hex;
     inspColorHex.textContent = sp.color_hex;
@@ -701,35 +958,140 @@
       inspSubsetPill.textContent = "Embedded";
     }
 
+    // Populate Font dropdowns with PDF original font FIRST so font never changes accidentally
+    populateFontSelects(origLabel);
+    state.editorFormat = {
+      fontChoice: "__original__",
+      size: Number(sp.size) || 12,
+      colorHex: sp.color_hex || "#18181b",
+      bold: Boolean(sp.is_bold),
+      italic: Boolean(sp.is_italic),
+      underline: Boolean(sp.underline),
+      strike: Boolean(sp.strike),
+    };
+
     inspTextarea.value = sp.text;
     inlineInput.value = sp.text;
-    inlineFontLabel.textContent = `${inspFontName.textContent} · ${sp.size}pt`;
+    inlineLockDot.hidden = false;
+    inlineFontLabel.textContent = `${origLabel} · ${sp.size}pt`;
+    btnInlineApply.textContent = "Apply";
+    btnInlineCopy.title = "Copy / Duplicate text with same format";
+    btnInlineDelete.title = "Delete selected text";
+    btnInlineCopy.hidden = false;
+    btnInlineDelete.hidden = false;
 
     const z = state.zoom;
     const [x0, y0, x1, y1] = sp.bbox;
     const stageW = pageStage.clientWidth;
     const stageH = pageStage.clientHeight;
     const spanPxW = (x1 - x0) * z;
-    const popW = Math.min(Math.max(460, spanPxW + 48), Math.max(280, stageW - 16), 820);
+    const popW = Math.min(Math.max(480, spanPxW + 48), Math.max(300, stageW - 16), 820);
     inlinePopover.style.width = `${Math.round(popW)}px`;
 
     const popLeft = Math.max(8, Math.min(stageW - popW - 8, x0 * z));
     let popTop = y1 * z + 8;
-    if (popTop + 170 > stageH) {
-      popTop = Math.max(8, y0 * z - 170);
+    if (popTop + 215 > stageH) {
+      popTop = Math.max(8, y0 * z - 215);
     }
     inlinePopover.style.left = `${Math.round(popLeft)}px`;
     inlinePopover.style.top = `${Math.round(popTop)}px`;
     inlinePopover.hidden = false;
 
+    syncFormatUI();
     autoResizeInlineInput();
-    checkLiveSubset(sp.text);
     inlineInput.focus();
     inlineInput.select();
+
+    if (!state.fontsLoaded) {
+      ensureSystemFontsLoaded().then(() => {
+        if (state.selectedSpan && state.selectedSpan.id === sp.id) {
+          const curVal = state.editorFormat.fontChoice;
+          populateFontSelects(origLabel);
+          state.editorFormat.fontChoice = curVal;
+          inlineFontSelect.value = curVal;
+          inspFontSelect.value = curVal;
+        }
+      });
+    }
+  }
+
+  function openAddTextAt(pdfX, pdfY, prefill = null) {
+    state.selectedSpan = null;
+    state.addTargetPos = { x: pdfX, y: pdfY };
+    spanPanel.hidden = true;
+    docSummaryPanel.hidden = false;
+
+    const z = state.zoom;
+    addCursorMarker.style.left = `${Math.round(pdfX * z)}px`;
+    addCursorMarker.style.top = `${Math.round(pdfY * z)}px`;
+    addCursorMarker.hidden = false;
+
+    const docFonts = (state.pageData && state.pageData.doc_fonts) || [];
+    const defaultFontChoice = docFonts.length > 0
+      ? `doc:${docFonts[0].font_key}`
+      : "std:Helvetica";
+
+    populateFontSelects(null);
+    if (prefill) {
+      let choice = prefill.fontChoice || defaultFontChoice;
+      if (choice === "__original__" && prefill.fontKey) {
+        choice = `doc:${prefill.fontKey}`;
+      }
+      const hasOption = Array.from(inlineFontSelect.options).some((o) => o.value === choice);
+      state.editorFormat = {
+        fontChoice: hasOption ? choice : defaultFontChoice,
+        size: Number(prefill.size) || 12,
+        colorHex: prefill.colorHex || "#18181b",
+        bold: Boolean(prefill.bold),
+        italic: Boolean(prefill.italic),
+        underline: Boolean(prefill.underline),
+        strike: Boolean(prefill.strike),
+      };
+      inlineInput.value = prefill.text || "";
+    } else {
+      state.editorFormat = {
+        fontChoice: defaultFontChoice,
+        size: 12,
+        colorHex: "#18181b",
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+      };
+      inlineInput.value = "";
+    }
+
+    inlineLockDot.hidden = true;
+    inlineFontLabel.textContent = "Add New Text";
+    btnInlineApply.textContent = "Add Text";
+    btnInlineCopy.title = "Copy text & format";
+    btnInlineDelete.title = "Close new text box";
+    btnInlineCopy.hidden = false;
+    btnInlineDelete.hidden = false;
+
+    const stageW = pageStage.clientWidth;
+    const stageH = pageStage.clientHeight;
+    const popW = Math.min(480, Math.max(300, stageW - 16));
+    inlinePopover.style.width = `${Math.round(popW)}px`;
+
+    const popLeft = Math.max(8, Math.min(stageW - popW - 8, pdfX * z));
+    let popTop = pdfY * z + 12;
+    if (popTop + 215 > stageH) {
+      popTop = Math.max(8, pdfY * z - 215);
+    }
+    inlinePopover.style.left = `${Math.round(popLeft)}px`;
+    inlinePopover.style.top = `${Math.round(popTop)}px`;
+    inlinePopover.hidden = false;
+
+    syncFormatUI();
+    autoResizeInlineInput();
+    inlineInput.focus();
   }
 
   function deselectSpan() {
     state.selectedSpan = null;
+    state.addTargetPos = null;
+    addCursorMarker.hidden = true;
     inlinePopover.hidden = true;
     spanPanel.hidden = true;
     docSummaryPanel.hidden = false;
@@ -739,8 +1101,35 @@
   }
 
   function checkLiveSubset(text) {
+    if (state.addTargetPos) {
+      const msg = `Placing new text at (${Math.round(state.addTargetPos.x)}, ${Math.round(state.addTargetPos.y)} pt)`;
+      setStatusMessage(inlineSubsetStatus, "status-info", msg);
+      return;
+    }
+
     const sp = state.selectedSpan;
     if (!sp || !state.pageData) return;
+
+    const fmt = state.editorFormat;
+    const styleModified =
+      fmt.fontChoice !== "__original__" ||
+      fmt.bold !== Boolean(sp.is_bold) ||
+      fmt.italic !== Boolean(sp.is_italic) ||
+      fmt.underline !== Boolean(sp.underline) ||
+      fmt.strike !== Boolean(sp.strike) ||
+      Math.abs(fmt.size - Number(sp.size)) >= 0.05 ||
+      fmt.colorHex.toLowerCase() !== (sp.color_hex || "").toLowerCase();
+
+    if (styleModified) {
+      const msg =
+        fmt.fontChoice === "__original__"
+          ? "Original font preserved with updated style/size/color."
+          : `Font updated to "${getSelectedFontDisplayName()}".`;
+      setStatusMessage(inspSubsetLive, "status-info", msg);
+      setStatusMessage(inlineSubsetStatus, "status-info", msg);
+      return;
+    }
+
     const fontMeta = state.pageData.fonts[sp.font_key];
     if (!fontMeta) {
       setStatusMessage(inspSubsetLive, "", "");
@@ -802,20 +1191,190 @@
   function setBusy(busy) {
     state.busy = busy;
     btnInlineApply.disabled = busy;
+    btnInlineCopy.disabled = busy;
+    btnInlineDelete.disabled = busy;
     btnInspApply.disabled = busy;
+    btnInspCopy.disabled = busy;
     btnInspDelete.disabled = busy;
   }
 
-  async function applyCurrentEdit(newTextOverride = null) {
+  function rememberCopiedFormat(text, fontName, fontKey = null) {
+    const fmt = state.editorFormat;
+    state.copiedFormat = {
+      text,
+      fontChoice: fmt.fontChoice,
+      fontName,
+      fontKey,
+      sourcePageNum: state.pageNum,
+      size: fmt.size,
+      colorHex: fmt.colorHex,
+      bold: fmt.bold,
+      italic: fmt.italic,
+      underline: fmt.underline,
+      strike: fmt.strike,
+    };
+    updateCopiedBanner();
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(() => {});
+    }
+  }
+
+  async function duplicateSelectedSpan() {
     if (!state.selectedSpan || !state.docId || state.busy) return;
+    const sp = state.selectedSpan;
+    const fmt = state.editorFormat;
+    const dupText = inlineInput.value || sp.text;
+    const fontLabel = getSelectedFontDisplayName().replace(/^Original:\s*/i, "");
+
+    rememberCopiedFormat(dupText, fontLabel, sp.font_key);
+    setBusy(true);
+    try {
+      const res = await apiJson(
+        `/api/doc/${state.docId}/page/${state.pageNum}/duplicate`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            span_id: sp.id,
+            override_text: dupText,
+            font_choice: fmt.fontChoice,
+            size: fmt.size,
+            color_hex: fmt.colorHex,
+            bold: fmt.bold,
+            italic: fmt.italic,
+            underline: fmt.underline,
+            strike: fmt.strike,
+          }),
+        }
+      );
+
+      state.pageData = res.page_data;
+      state.docInfo.can_undo = res.can_undo;
+      state.docInfo.can_redo = res.can_redo;
+      state.docInfo.edit_count = res.edit_count;
+      state.editLog.push({
+        oldText: `Copied "${sp.text}"`,
+        newText: res.new_text,
+        font: res.font_report?.primary_font || sp.font,
+      });
+      state.redoLog = [];
+
+      pageImage.src = buildPageImageUrl();
+      renderSpanOverlay();
+      updateToolbar();
+
+      // Select the newly duplicated span so user can edit or move it right away
+      const [nox, noy] = res.new_origin || [0, 0];
+      const dupMatch = (state.pageData?.spans || []).find(
+        (s) =>
+          s.text === res.new_text &&
+          Math.abs(s.origin[0] - nox) < 3 &&
+          Math.abs(s.origin[1] - noy) < 3
+      );
+      if (dupMatch) {
+        selectSpan(dupMatch);
+      } else {
+        deselectSpan();
+      }
+      showToast(`Copied with exact format (${res.font_report?.primary_font || fontLabel})`, "ok");
+    } catch (err) {
+      showToast(`Copy failed: ${err.message}`, "error", 5000);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function commitAddText(textValue, overridePos = null, overrideFormat = null) {
+    if (!state.docId || state.busy) return;
+    const text = (textValue || "").trimEnd();
+    if (!text.trim()) {
+      showToast("Please type some text to add.", "error", 2500);
+      return;
+    }
+    const pos = overridePos || state.addTargetPos;
+    if (!pos) return;
+    const fmt = overrideFormat || state.editorFormat;
+    const baselineY = pos.y + (Number(fmt.size) || 12) * 0.35;
+
+    setBusy(true);
+    try {
+      const res = await apiJson(
+        `/api/doc/${state.docId}/page/${state.pageNum}/add`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text,
+            x: pos.x,
+            y: baselineY,
+            font_choice: fmt.fontChoice,
+            size: fmt.size,
+            color_hex: fmt.colorHex,
+            bold: fmt.bold,
+            italic: fmt.italic,
+            underline: fmt.underline,
+            strike: fmt.strike,
+            source_page_num: fmt.sourcePageNum ?? null,
+            source_font_key: fmt.fontKey ?? null,
+          }),
+        }
+      );
+
+      state.pageData = res.page_data;
+      state.docInfo.can_undo = res.can_undo;
+      state.docInfo.can_redo = res.can_redo;
+      state.docInfo.edit_count = res.edit_count;
+      state.editLog.push({
+        oldText: "(Added text)",
+        newText: text,
+        font: res.font_report?.primary_font || "Text",
+      });
+      state.redoLog = [];
+
+      setAddMode(false);
+      deselectSpan();
+      pageImage.src = buildPageImageUrl();
+      renderSpanOverlay();
+      updateToolbar();
+
+      showToast(`Added text (${res.font_report?.primary_font || "PDF"})`, "ok");
+    } catch (err) {
+      showToast(`Add text failed: ${err.message}`, "error", 5000);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function applyCurrentEdit(newTextOverride = null) {
+    if (state.addTargetPos) {
+      const txt = newTextOverride !== null ? newTextOverride : inlineInput.value;
+      await commitAddText(txt);
+      return;
+    }
+
+    if (!state.selectedSpan || !state.docId || state.busy) return;
+    const sp = state.selectedSpan;
+    const fmt = state.editorFormat;
     const newText = newTextOverride !== null ? newTextOverride : inspTextarea.value;
-    if (newText === state.selectedSpan.text) {
+    const isDelete = newText === "";
+
+    const styleChanged =
+      !isDelete &&
+      (fmt.fontChoice !== "__original__" ||
+        Math.abs(fmt.size - Number(sp.size)) >= 0.05 ||
+        fmt.colorHex.toLowerCase() !== (sp.color_hex || "").toLowerCase() ||
+        fmt.bold !== Boolean(sp.is_bold) ||
+        fmt.italic !== Boolean(sp.is_italic) ||
+        fmt.underline !== Boolean(sp.underline) ||
+        fmt.strike !== Boolean(sp.strike));
+
+    if (newText === sp.text && !styleChanged) {
       deselectSpan();
       return;
     }
 
-    const prevText = state.selectedSpan.text;
-    const prevFont = state.selectedSpan.font;
+    const prevText = sp.text;
+    const prevFont = sp.font;
     setBusy(true);
     try {
       const res = await apiJson(
@@ -824,9 +1383,16 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            span_id: state.selectedSpan.id,
+            span_id: sp.id,
             new_text: newText,
             anchor: state.anchor,
+            font_choice: fmt.fontChoice,
+            size: fmt.size,
+            color_hex: fmt.colorHex,
+            bold: fmt.bold,
+            italic: fmt.italic,
+            underline: fmt.underline,
+            strike: fmt.strike,
           }),
         }
       );
@@ -854,6 +1420,8 @@
         showToast("Text deleted.", "ok");
       } else if (rep.exact_font_preserved) {
         showToast(`Updated in exact PDF font: ${rep.primary_font}`, "ok");
+      } else if (fmt.fontChoice !== "__original__") {
+        showToast(`Updated in ${rep.primary_font}`, "ok");
       } else if (rep.matched_system_font) {
         showToast(
           `Updated in ${rep.primary_font} + "${rep.matched_system_font}" for new char(s)`,
@@ -915,7 +1483,7 @@
 
   fileInput.addEventListener("change", (e) => {
     const file = e.target.files[0];
-    if (file) openPdfFile(file);
+    if (file) openPdfWithConfirm(file);
     fileInput.value = "";
   });
 
@@ -946,7 +1514,7 @@
     dropOverlay.hidden = true;
     const file = e.dataTransfer?.files?.[0];
     if (file && file.name.toLowerCase().endsWith(".pdf")) {
-      openPdfFile(file);
+      openPdfWithConfirm(file);
     } else if (file) {
       showToast("Please drop a .pdf file.", "error");
     }
@@ -986,13 +1554,22 @@
     setMoveMode(!state.moveMode);
   });
 
+  btnAddMode.addEventListener("click", () => {
+    setAddMode(!state.addMode);
+  });
+
   btnUndo.addEventListener("click", doUndo);
   btnRedo.addEventListener("click", doRedo);
 
   btnDownload.addEventListener("click", () => {
     if (!state.docId) return;
     setMobileDrawerOpen(false);
-    window.location.href = `/api/doc/${state.docId}/download`;
+    const link = document.createElement("a");
+    link.href = `/api/doc/${state.docId}/download`;
+    link.download = "";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
   });
 
   function setMobileDrawerOpen(open) {
@@ -1010,6 +1587,7 @@
       if (fileCluster) drawerFileSlot.appendChild(fileCluster);
       if (pageCluster) drawerPageSlot.appendChild(pageCluster);
       if (historyCluster) drawerToolsSlot.appendChild(historyCluster);
+      if (btnAddMode) drawerToolsSlot.appendChild(btnAddMode);
       if (chkShowBoxesWrap) drawerToolsSlot.appendChild(chkShowBoxesWrap);
       if (btnDownload) drawerExportSlot.appendChild(btnDownload);
     } else {
@@ -1101,9 +1679,72 @@
     }
   });
 
+  // Sync font, size, color, and B/I/U/S formatting between Inline Popover & Inspector
+  for (const sel of [inlineFontSelect, inspFontSelect]) {
+    sel.addEventListener("change", () => {
+      state.editorFormat.fontChoice = sel.value;
+      syncFormatUI();
+    });
+  }
+  for (const inp of [inlineSizeInput, inspSizeInput]) {
+    inp.addEventListener("input", () => {
+      const val = parseFloat(inp.value);
+      if (!Number.isNaN(val) && val >= 4 && val <= 144) {
+        state.editorFormat.size = val;
+        syncFormatUI();
+      }
+    });
+  }
+  for (const clr of [inlineColorInput, inspColorInput]) {
+    clr.addEventListener("input", () => {
+      state.editorFormat.colorHex = clr.value;
+      syncFormatUI();
+    });
+  }
+
+  const toggleStyle = (key) => {
+    state.editorFormat[key] = !state.editorFormat[key];
+    syncFormatUI();
+  };
+  btnInlineBold.addEventListener("click", () => toggleStyle("bold"));
+  btnInspBold.addEventListener("click", () => toggleStyle("bold"));
+  btnInlineItalic.addEventListener("click", () => toggleStyle("italic"));
+  btnInspItalic.addEventListener("click", () => toggleStyle("italic"));
+  btnInlineUnderline.addEventListener("click", () => toggleStyle("underline"));
+  btnInspUnderline.addEventListener("click", () => toggleStyle("underline"));
+  btnInlineStrike.addEventListener("click", () => toggleStyle("strike"));
+  btnInspStrike.addEventListener("click", () => toggleStyle("strike"));
+
+  // Prevent header drag when clicking Copy or Delete icon buttons
+  btnInlineCopy.addEventListener("pointerdown", (e) => e.stopPropagation());
+  btnInlineDelete.addEventListener("pointerdown", (e) => e.stopPropagation());
+
+  btnInlineCopy.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (state.selectedSpan) {
+      duplicateSelectedSpan();
+    } else if (state.addTargetPos) {
+      const txt = inlineInput.value;
+      if (txt) {
+        rememberCopiedFormat(txt, getSelectedFontDisplayName());
+        showToast("Copied text & format", "ok", 2200);
+      }
+    }
+  });
+
+  btnInlineDelete.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (state.selectedSpan) {
+      applyCurrentEdit("");
+    } else {
+      deselectSpan();
+    }
+  });
+
   btnInlineApply.addEventListener("click", () => applyCurrentEdit(inlineInput.value));
   btnInlineCancel.addEventListener("click", deselectSpan);
   btnInspApply.addEventListener("click", () => applyCurrentEdit(inspTextarea.value));
+  btnInspCopy.addEventListener("click", duplicateSelectedSpan);
   btnInspDelete.addEventListener("click", () => applyCurrentEdit(""));
   btnDeselect.addEventListener("click", deselectSpan);
 
@@ -1117,6 +1758,14 @@
   });
 
   pageStage.addEventListener("click", (e) => {
+    if (state.addMode && state.docId) {
+      const rect = pageStage.getBoundingClientRect();
+      const pdfX = Math.max(6, (e.clientX - rect.left) / state.zoom);
+      const pdfY = Math.max(8, (e.clientY - rect.top) / state.zoom);
+      openAddTextAt(pdfX, pdfY);
+      return;
+    }
+
     if (e.target === pageImage || e.target === spanLayer) {
       deselectSpan();
       if (state.moveMode) {
@@ -1131,13 +1780,47 @@
 
   // Global keyboard shortcuts
   window.addEventListener("keydown", (e) => {
+    if (!confirmModal.hidden) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeConfirmModal();
+      }
+      return;
+    }
+
+    // Intercept F5 and Ctrl/Cmd+R when a PDF is open to show custom-designed confirmation modal
+    const isReloadShortcut =
+      e.key === "F5" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r");
+    if (isReloadShortcut && state.docId) {
+      e.preventDefault();
+      openConfirmModal({
+        title: "Refresh page?",
+        message:
+          "You have a PDF open right now. Refreshing will clear your current editing session unless you download it first.",
+        confirmLabel: "Refresh Page",
+        onConfirm: () => {
+          state.allowUnload = true;
+          window.location.reload();
+        },
+      });
+      return;
+    }
+
     const active = document.activeElement;
-    const isTyping = active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA");
+    const isTyping =
+      active &&
+      (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT");
     if (isTyping) return;
 
     if (e.key.toLowerCase() === "m" && state.docId && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
       setMoveMode(!state.moveMode);
+      return;
+    }
+
+    if (e.key.toLowerCase() === "t" && state.docId && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      setAddMode(!state.addMode);
       return;
     }
 
@@ -1153,15 +1836,39 @@
       return;
     }
 
-    // Arrow-key nudging for selected text box in Move Mode
+    if (e.key === "Escape" && state.addMode) {
+      e.preventDefault();
+      setAddMode(false);
+      return;
+    }
+
     if (
-      state.moveMode &&
-      state.moveSelectedId &&
-      state.pageData &&
-      ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)
+      (e.ctrlKey || e.metaKey) &&
+      e.key.toLowerCase() === "v" &&
+      state.docId &&
+      state.copiedFormat &&
+      state.pageData
     ) {
+      e.preventDefault();
+      const targetPos = state.addTargetPos || {
+        x: 60,
+        y: Math.min(state.pageData.height - 40, 80),
+      };
+      openAddTextAt(targetPos.x, targetPos.y, state.copiedFormat);
+      showToast("Ready to paste copied text with exact format", "info", 2200);
+      return;
+    }
+
+    // Arrow-key nudging or Delete for selected text box in Move Mode
+    if (state.moveMode && state.moveSelectedId && state.pageData) {
       const targetSp = state.pageData.spans.find((s) => s.id === state.moveSelectedId);
-      if (targetSp) {
+      if (targetSp && (e.key === "Delete" || e.key === "Backspace")) {
+        e.preventDefault();
+        state.selectedSpan = targetSp;
+        applyCurrentEdit("");
+        return;
+      }
+      if (targetSp && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
         e.preventDefault();
         const step = e.shiftKey ? 5 : 1;
         const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
@@ -1192,5 +1899,13 @@
       state.pageNum += 1;
       renderCurrentPage();
     }
+  });
+
+  // Fallback native warning for browser toolbar Reload button or closing the tab
+  window.addEventListener("beforeunload", (e) => {
+    if (!state.docId || state.allowUnload) return;
+    e.preventDefault();
+    e.returnValue = "";
+    return "";
   });
 })();

@@ -67,6 +67,13 @@
         <span>Move Text</span>
       </button>
 
+      <button type="button" class="btn btn-mode btn-sm" id="btnAddMode" aria-pressed="false" title="Add new text anywhere on the page (T)">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 4V2.5h9V4M7 2.5v11M5 13.5h4M12.5 9v5M10 11.5h5"/>
+        </svg>
+        <span>Add Text</span>
+      </button>
+
       <button type="button" class="btn btn-primary btn-sm" id="btnDownload">Download PDF</button>
 
       <button type="button" class="btn btn-icon mobile-menu-btn" id="btnMobileMenu" aria-label="Open tools menu" aria-expanded="false" aria-controls="mobileDrawer">
@@ -134,14 +141,44 @@
           <img id="pageImage" alt="Rendered PDF page" draggable="false" />
           <div class="span-layer" id="spanLayer"></div>
           <div class="snap-layer" id="snapLayer" aria-hidden="true"></div>
+          <div class="add-cursor-marker" id="addCursorMarker" hidden aria-hidden="true"></div>
 
-          <!-- Inline floating editor anchored to clicked span -->
+          <!-- Inline floating editor anchored to clicked span or new-text position -->
           <div class="inline-popover" id="inlinePopover" role="dialog" aria-label="Inline text editor" hidden>
             <div class="inline-meta" id="inlineDragHandle" title="Drag to reposition">
-              <span class="lock-dot" aria-hidden="true"></span>
+              <span class="lock-dot" id="inlineLockDot" aria-hidden="true"></span>
               <span class="inline-font-label" id="inlineFontLabel">Font Locked</span>
-              <span class="inline-hint">Enter to apply · Shift+Enter newline · Esc cancel</span>
+              <div class="inline-meta-actions">
+                <span class="inline-hint">Enter apply · Esc cancel</span>
+                <button type="button" class="btn-inline-icon" id="btnInlineCopy" title="Copy / Duplicate text with same format" aria-label="Copy selected text with same format">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="5.5" y="5.5" width="8" height="8" rx="1.4"/>
+                    <path d="M10.5 5.5V3.9A1.4 1.4 0 0 0 9.1 2.5H3.9A1.4 1.4 0 0 0 2.5 3.9v5.2a1.4 1.4 0 0 0 1.4 1.4h1.6"/>
+                  </svg>
+                </button>
+                <button type="button" class="btn-inline-icon btn-inline-danger" id="btnInlineDelete" title="Delete selected text" aria-label="Delete selected text">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                    <path d="M4 4l8 8M12 4l-8 8"/>
+                  </svg>
+                </button>
+              </div>
             </div>
+
+            <div class="inline-format-bar" id="inlineFormatBar" aria-label="Text formatting">
+              <select id="inlineFontSelect" class="fmt-select" aria-label="Text font" title="Text font (PDF original selected first)"></select>
+              <label class="fmt-size-wrap" title="Font size (pt)">
+                <input type="number" id="inlineSizeInput" class="fmt-size" min="4" max="144" step="0.5" value="12" aria-label="Font size in pt" />
+                <span>pt</span>
+              </label>
+              <input type="color" id="inlineColorInput" class="fmt-color" value="#18181b" aria-label="Text color" title="Text color" />
+              <div class="fmt-style-group" role="group" aria-label="Text style">
+                <button type="button" class="fmt-btn" id="btnInlineBold" aria-pressed="false" title="Bold"><strong>B</strong></button>
+                <button type="button" class="fmt-btn" id="btnInlineItalic" aria-pressed="false" title="Italic"><em>I</em></button>
+                <button type="button" class="fmt-btn" id="btnInlineUnderline" aria-pressed="false" title="Underline"><u>U</u></button>
+                <button type="button" class="fmt-btn" id="btnInlineStrike" aria-pressed="false" title="Strikethrough"><s>S</s></button>
+              </div>
+            </div>
+
             <textarea id="inlineInput" rows="2" aria-label="Edit selected PDF text" autocomplete="off" spellcheck="false"></textarea>
             <div class="inline-footer">
               <div class="inline-subset-status" id="inlineSubsetStatus" aria-live="polite"></div>
@@ -179,6 +216,20 @@
             <span>Drag any text box to reposition it. Magenta guides snap to edges, centers, and text baselines. Hold <code>Shift</code> to move freely, or use arrow keys to nudge selected text.</span>
           </div>
 
+          <div class="move-banner add-banner" id="addModeBanner" hidden>
+            <strong>Add Text Mode Active</strong>
+            <span>Click anywhere on the PDF page to place new text. Choose font, size, color, and Bold / Italic / Underline / Strikethrough styles.</span>
+          </div>
+
+          <div class="copied-banner" id="copiedFormatBanner" hidden>
+            <div class="copied-banner-head">
+              <strong>Copied Format Ready</strong>
+              <span id="copiedFormatMeta"></span>
+            </div>
+            <code id="copiedFormatText"></code>
+            <span class="copied-hint">Click on page in Add Text mode or press <code>Ctrl+V</code> to paste with exact format.</span>
+          </div>
+
           <p class="tip-box" id="editTipBox">
             Select any outlined text region on the page to edit its wording. Font family, weight, size, and color stay locked.
           </p>
@@ -203,8 +254,27 @@
           </div>
 
           <label class="field-label" for="inspTextarea">Text Content</label>
-          <textarea id="inspTextarea" rows="5" spellcheck="false"></textarea>
+          <textarea id="inspTextarea" rows="4" spellcheck="false"></textarea>
           <div class="subset-live" id="inspSubsetLive" aria-live="polite"></div>
+
+          <div class="insp-format-panel">
+            <label class="field-label" for="inspFontSelect">Font Family</label>
+            <select id="inspFontSelect" class="fmt-select fmt-select-full" aria-label="Inspector font family"></select>
+
+            <div class="insp-format-row">
+              <label class="fmt-size-wrap fmt-size-full" title="Font size (pt)">
+                <input type="number" id="inspSizeInput" class="fmt-size" min="4" max="144" step="0.5" value="12" aria-label="Inspector font size" />
+                <span>pt</span>
+              </label>
+              <input type="color" id="inspColorInput" class="fmt-color" value="#18181b" aria-label="Inspector text color" title="Text color" />
+              <div class="fmt-style-group" role="group" aria-label="Inspector text style">
+                <button type="button" class="fmt-btn" id="btnInspBold" aria-pressed="false" title="Bold"><strong>B</strong></button>
+                <button type="button" class="fmt-btn" id="btnInspItalic" aria-pressed="false" title="Italic"><em>I</em></button>
+                <button type="button" class="fmt-btn" id="btnInspUnderline" aria-pressed="false" title="Underline"><u>U</u></button>
+                <button type="button" class="fmt-btn" id="btnInspStrike" aria-pressed="false" title="Strikethrough"><s>S</s></button>
+              </div>
+            </div>
+          </div>
 
           <div class="anchor-row">
             <span class="field-label" id="anchorLabel">Anchor Edge</span>
@@ -221,7 +291,17 @@
 
           <div class="action-row">
             <button type="button" class="btn btn-primary" id="btnInspApply">Apply Edit</button>
-            <button type="button" class="btn btn-danger-ghost" id="btnInspDelete" title="Remove this text from the page">Delete</button>
+            <button type="button" class="btn btn-ghost btn-icon-action" id="btnInspCopy" title="Copy / Duplicate text with same format" aria-label="Copy selected text with same format">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="5.5" y="5.5" width="8" height="8" rx="1.4"/>
+                <path d="M10.5 5.5V3.9A1.4 1.4 0 0 0 9.1 2.5H3.9A1.4 1.4 0 0 0 2.5 3.9v5.2a1.4 1.4 0 0 0 1.4 1.4h1.6"/>
+              </svg>
+            </button>
+            <button type="button" class="btn btn-danger-ghost btn-icon-action" id="btnInspDelete" title="Delete selected text" aria-label="Delete selected text">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M4 4l8 8M12 4l-8 8"/>
+              </svg>
+            </button>
           </div>
         </div>
       </aside>
@@ -257,6 +337,35 @@
   <!-- Full-window drop indicator when dragging a PDF over an open document -->
   <div class="drop-overlay" id="dropOverlay" hidden aria-hidden="true">
     <div class="drop-overlay-box">Drop PDF file to open</div>
+  </div>
+
+  <!-- Custom Studio Confirmation Modal -->
+  <div class="confirm-backdrop" id="confirmModal" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmMessage" hidden>
+    <div class="confirm-card">
+      <div class="confirm-head">
+        <div class="confirm-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+            <line x1="12" y1="9" x2="12" y2="13"/>
+            <line x1="12" y1="17" x2="12.01" y2="17"/>
+          </svg>
+        </div>
+        <div class="confirm-copy">
+          <h2 class="confirm-title" id="confirmTitle">Leave current PDF?</h2>
+          <p class="confirm-message" id="confirmMessage">You have an open PDF document. Refreshing will clear your current session.</p>
+        </div>
+      </div>
+
+      <div class="confirm-doc-pill" id="confirmDocMeta">
+        <span class="confirm-doc-name" id="confirmDocName"></span>
+        <span class="confirm-doc-edits" id="confirmDocEdits"></span>
+      </div>
+
+      <div class="confirm-actions">
+        <button type="button" class="btn btn-ghost" id="btnConfirmCancel">Stay &amp; Keep Editing</button>
+        <button type="button" class="btn btn-danger-solid" id="btnConfirmProceed">Refresh Page</button>
+      </div>
+    </div>
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>

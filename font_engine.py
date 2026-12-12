@@ -62,6 +62,52 @@ def strip_subset_prefix(font_name: str) -> str:
     return m.group(1) if m else font_name
 
 
+def strip_style_suffixes(font_name: str) -> str:
+    """Extract base family name by stripping subset prefix and common PostScript style suffixes."""
+    clean = strip_subset_prefix(font_name).replace("#20", " ").strip()
+    clean = re.sub(r"(PS)?MT$", "", clean, flags=re.I).strip()
+    prev = None
+    while prev != clean:
+        prev = clean
+        clean = re.sub(
+            r"[-_,\s]+(Bold\s*Italic|Bold\s*Oblique|Semi\s*Bold|Demi\s*Bold|Extra\s*Bold|Regular|Roman|Normal|Medium|Light|Thin|Black|Heavy|Book|Italic|Oblique|Bold|Slant)$",
+            "",
+            clean,
+            flags=re.I,
+        ).strip()
+    clean = re.sub(
+        r"(BoldItalic|BoldOblique|Bold|Italic|Oblique|Regular)$",
+        "",
+        clean,
+        flags=re.I,
+    ).strip()
+    return clean or strip_subset_prefix(font_name).replace("#20", " ").strip()
+
+
+def infer_font_styles(font_name: str, flags: int = 0) -> Tuple[bool, bool]:
+    """Infer (is_bold, is_italic) from MuPDF span flags and font name."""
+    name_l = strip_subset_prefix(font_name).lower()
+    is_bold = bool(flags & 16) or any(
+        tok in name_l for tok in ("bold", "black", "heavy", "semibold", "demibold", "extrabold")
+    )
+    is_italic = bool(flags & 2) or any(
+        tok in name_l for tok in ("italic", "oblique", "slant")
+    )
+    return is_bold, is_italic
+
+
+def std14_code_for_family(family: str, is_bold: bool, is_italic: bool) -> Optional[str]:
+    """Return Standard 14 PyMuPDF font code for Helvetica/Times/Courier + style, or None."""
+    k = normalize_font_key(family)
+    if k in ("helvetica", "helv", "arial", "sans", "sansserif"):
+        return ("hebi" if is_italic else "hebo") if is_bold else ("heit" if is_italic else "helv")
+    if k in ("times", "timesroman", "timesnewroman", "tiro", "serif"):
+        return ("tibi" if is_italic else "tibo") if is_bold else ("tiit" if is_italic else "tiro")
+    if k in ("courier", "couriernew", "cour", "mono", "monospace"):
+        return ("cobi" if is_italic else "cobo") if is_bold else ("coit" if is_italic else "cour")
+    return None
+
+
 def normalize_font_key(name: str) -> str:
     """Normalize a font name for fuzzy matching across PDF/PostScript/Windows names."""
     clean = strip_subset_prefix(name)
@@ -396,6 +442,17 @@ class SystemFontIndex:
 
         return None
 
+    def list_families(self) -> List[str]:
+        """Return sorted unique display family names for installed system fonts."""
+        self.ensure_indexed()
+        families: Set[str] = set()
+        for entry in self._entries:
+            fam = (entry.family or "").strip()
+            if not fam or fam.startswith("@"):
+                continue
+            families.add(fam)
+        return sorted(families, key=lambda s: s.lower())
+
 
 SYSTEM_FONTS = SystemFontIndex()
 
@@ -668,6 +725,262 @@ class PdfFontManager:
                     if rf and rf.has_char(ch):
                         return rf
         return None
+
+    def resolve_font_by_key(self, page: pymupdf.Page, font_key: str) -> Optional[ResolvedFont]:
+        """Resolve a document font identified by 'xref_<n>'."""
+        if font_key.startswith("xref_"):
+            try:
+                target_xref = int(font_key.split("_", 1)[1])
+            except ValueError:
+                return None
+            for f_info in page.get_fonts(full=True):
+                xref, _ext, _ftype, basefont, _refname, _enc, _ = f_info
+                if xref == target_xref:
+                    return self.get_resolved_font(xref, basefont, 0)
+            for p_idx in range(len(self.doc)):
+                for f_info in self.doc[p_idx].get_fonts(full=True):
+                    xref, _ext, _ftype, basefont, _refname, _enc, _ = f_info
+                    if xref == target_xref:
+                        return self.get_resolved_font(xref, basefont, 0)
+        return None
+
+    def find_family_variant_in_doc(
+        self, base_family: str, is_bold: bool, is_italic: bool, required_chars: str = ""
+    ) -> Optional[ResolvedFont]:
+        """Find an embedded/std14 font in the PDF matching base_family + exact bold/italic."""
+        target_fam_k = normalize_font_key(strip_style_suffixes(base_family))
+        if not target_fam_k:
+            return None
+
+        best_rf: Optional[ResolvedFont] = None
+        best_hits = -1
+        for p_idx in range(len(self.doc)):
+            for f_info in self.doc[p_idx].get_fonts(full=True):
+                xref, _ext, _ftype, basefont, _refname, _enc, _ = f_info
+                fam_k = normalize_font_key(strip_style_suffixes(basefont))
+                if fam_k != target_fam_k:
+                    continue
+                fb, fi = infer_font_styles(basefont, 0)
+                if fb != is_bold or fi != is_italic:
+                    continue
+                rf = self.get_resolved_font(xref, basefont, (16 if fb else 0) | (2 if fi else 0))
+                if not rf:
+                    continue
+                hits = sum(1 for ch in required_chars if rf.has_char(ch)) if required_chars else 0
+                if hits > best_hits:
+                    best_hits = hits
+                    best_rf = rf
+                if required_chars and hits == len(required_chars):
+                    return rf
+        return best_rf
+
+    def plan_styled_runs(
+        self,
+        page: pymupdf.Page,
+        primary_font: Optional[ResolvedFont],
+        orig_font_name: str,
+        orig_flags: int,
+        text: str,
+        font_choice: str = "__original__",
+        target_bold: Optional[bool] = None,
+        target_italic: Optional[bool] = None,
+    ) -> Tuple[List[dict], dict]:
+        """Plan text runs respecting optional font_choice and bold/italic overrides.
+
+        When font_choice == '__original__' and bold/italic match the original span,
+        delegates directly to plan_text_runs so zero font change occurs.
+        """
+        orig_bold, orig_italic = infer_font_styles(orig_font_name, orig_flags)
+        want_bold = orig_bold if target_bold is None else bool(target_bold)
+        want_italic = orig_italic if target_italic is None else bool(target_italic)
+
+        if font_choice == "__original__" and want_bold == orig_bold and want_italic == orig_italic:
+            runs, report = self.plan_text_runs(page, primary_font, orig_font_name, orig_flags, text)
+            for r in runs:
+                r.setdefault("synth_bold", False)
+                r.setdefault("synth_italic", False)
+            return runs, report
+
+        chosen_rf: Optional[ResolvedFont] = None
+        chosen_std_code: Optional[str] = None
+        chosen_sys: Optional[SystemFontEntry] = None
+        family_label = strip_subset_prefix(orig_font_name)
+
+        if font_choice == "__original__":
+            base_fam = strip_style_suffixes(primary_font.pdf_name if primary_font else orig_font_name)
+            family_label = base_fam
+            doc_var = self.find_family_variant_in_doc(base_fam, want_bold, want_italic, text)
+            if doc_var:
+                chosen_rf = doc_var
+            else:
+                if primary_font and primary_font.is_standard14:
+                    chosen_std_code = std14_code_for_family(base_fam, want_bold, want_italic)
+                if not chosen_std_code:
+                    sm = SYSTEM_FONTS.find_match(
+                        base_fam,
+                        is_bold=want_bold,
+                        is_italic=want_italic,
+                        is_serif=bool(orig_flags & 4),
+                        is_mono=bool(orig_flags & 8),
+                    )
+                    if sm and sm.is_bold == want_bold and sm.is_italic == want_italic:
+                        chosen_sys = sm
+                    elif primary_font and (
+                        (want_bold and not orig_bold) or (want_italic and not orig_italic)
+                    ):
+                        chosen_rf = primary_font
+                    elif sm:
+                        chosen_sys = sm
+                    else:
+                        chosen_rf = primary_font
+
+        elif font_choice.startswith("doc:"):
+            doc_key = font_choice[4:]
+            doc_rf = self.resolve_font_by_key(page, doc_key)
+            if doc_rf:
+                family_label = doc_rf.pdf_name
+                fb, fi = infer_font_styles(doc_rf.pdf_name, doc_rf.flags)
+                if fb == want_bold and fi == want_italic:
+                    chosen_rf = doc_rf
+                else:
+                    base_fam = strip_style_suffixes(doc_rf.pdf_name)
+                    doc_var = self.find_family_variant_in_doc(base_fam, want_bold, want_italic, text)
+                    if doc_var:
+                        chosen_rf = doc_var
+                    elif doc_rf.is_standard14:
+                        chosen_std_code = std14_code_for_family(base_fam, want_bold, want_italic)
+                    else:
+                        sm = SYSTEM_FONTS.find_match(base_fam, is_bold=want_bold, is_italic=want_italic)
+                        if sm and sm.is_bold == want_bold and sm.is_italic == want_italic:
+                            chosen_sys = sm
+                        else:
+                            chosen_rf = doc_rf
+
+        elif font_choice.startswith("std:"):
+            fam = font_choice[4:]
+            family_label = fam
+            chosen_std_code = std14_code_for_family(fam, want_bold, want_italic) or "helv"
+
+        else:
+            fam = font_choice[4:] if font_choice.startswith("sys:") else font_choice
+            family_label = fam
+            sm = SYSTEM_FONTS.find_match(fam, is_bold=want_bold, is_italic=want_italic)
+            if sm:
+                chosen_sys = sm
+            else:
+                chosen_std_code = std14_code_for_family(fam, want_bold, want_italic) or "helv"
+
+        if chosen_rf is not None:
+            rf_bold, rf_italic = infer_font_styles(chosen_rf.pdf_name, chosen_rf.flags)
+            synth_b = want_bold and not rf_bold
+            synth_i = want_italic and not rf_italic
+            eff_flags = (chosen_rf.flags & ~18) | (16 if want_bold else 0) | (2 if want_italic else 0)
+            runs, report = self.plan_text_runs(page, chosen_rf, chosen_rf.pdf_name, eff_flags, text)
+            for r in runs:
+                r["synth_bold"] = synth_b
+                r["synth_italic"] = synth_i
+            return runs, report
+
+        if chosen_std_code is not None:
+            std_font = pymupdf.Font(chosen_std_code)
+            std_rf = ResolvedFont(
+                xref=0,
+                pdf_name=std_font.name,
+                raw_basefont=std_font.name,
+                is_standard14=True,
+                builtin_name=chosen_std_code,
+                pymupdf_font=std_font,
+                flags=(16 if want_bold else 0) | (2 if want_italic else 0),
+            )
+            runs, report = self.plan_text_runs(page, std_rf, std_font.name, std_rf.flags, text)
+            for r in runs:
+                r["synth_bold"] = False
+                r["synth_italic"] = False
+            report["exact_font_preserved"] = (font_choice == "__original__")
+            return runs, report
+
+        if chosen_sys is not None:
+            sf = SYSTEM_FONTS.get_pymupdf_font(chosen_sys)
+            sf_buf = SYSTEM_FONTS.get_font_buffer(chosen_sys)
+            synth_b = want_bold and not chosen_sys.is_bold
+            synth_i = want_italic and not chosen_sys.is_italic
+            runs: List[dict] = []
+            used_modes: Set[str] = set()
+            missing_chars: List[str] = []
+            fb_label: Optional[str] = None
+            for ch in text:
+                if ch in (" ", "\xa0") or sf.has_glyph(ord(ch)):
+                    info = {
+                        "mode": "system_match",
+                        "font": sf,
+                        "builtin_name": None,
+                        "font_buffer": sf_buf,
+                        "label": chosen_sys.full_name,
+                        "synth_bold": synth_b,
+                        "synth_italic": synth_i,
+                    }
+                    used_modes.add("system_match")
+                else:
+                    missing_chars.append(ch)
+                    used_modes.add("fallback")
+                    um = None
+                    for uni_probe in ("Segoe UI", "Arial", "Cambria"):
+                        um = SYSTEM_FONTS.find_match(
+                            uni_probe, is_bold=want_bold, is_italic=want_italic, required_chars=ch
+                        )
+                        if um:
+                            break
+                    if um:
+                        uf = SYSTEM_FONTS.get_pymupdf_font(um)
+                        fb_label = um.full_name
+                        info = {
+                            "mode": "fallback",
+                            "font": uf,
+                            "builtin_name": None,
+                            "font_buffer": SYSTEM_FONTS.get_font_buffer(um),
+                            "label": um.full_name,
+                            "synth_bold": want_bold and not um.is_bold,
+                            "synth_italic": want_italic and not um.is_italic,
+                        }
+                    else:
+                        fb_code = ("hebi" if want_italic else "hebo") if want_bold else ("heit" if want_italic else "helv")
+                        fb_f = pymupdf.Font(fb_code)
+                        fb_label = fb_f.name
+                        info = {
+                            "mode": "fallback",
+                            "font": fb_f,
+                            "builtin_name": fb_code,
+                            "font_buffer": None,
+                            "label": fb_f.name,
+                            "synth_bold": False,
+                            "synth_italic": False,
+                        }
+                if (
+                    runs
+                    and runs[-1]["mode"] == info["mode"]
+                    and runs[-1]["label"] == info["label"]
+                    and runs[-1]["builtin_name"] == info["builtin_name"]
+                ):
+                    runs[-1]["text"] += ch
+                else:
+                    runs.append({**info, "text": ch})
+
+            report = {
+                "exact_font_preserved": False,
+                "primary_font": chosen_sys.full_name,
+                "modes_used": sorted(used_modes),
+                "missing_from_subset": sorted(set(missing_chars)),
+                "matched_system_font": chosen_sys.full_name,
+                "fallback_font": fb_label,
+            }
+            return runs, report
+
+        eff_flags = (orig_flags & ~18) | (16 if want_bold else 0) | (2 if want_italic else 0)
+        runs, report = self.plan_text_runs(page, primary_font, family_label, eff_flags, text)
+        for r in runs:
+            r["synth_bold"] = want_bold and not orig_bold
+            r["synth_italic"] = want_italic and not orig_italic
+        return runs, report
 
     def plan_text_runs(
         self,

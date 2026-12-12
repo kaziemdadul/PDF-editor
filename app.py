@@ -157,6 +157,14 @@ def page_spans(doc_id: str, page_num: int):
         return jsonify({"error": f"Failed to read page spans: {exc}"}), 500
 
 
+@app.get("/api/fonts")
+def list_available_fonts():
+    return jsonify({
+        "standard_fonts": ["Helvetica", "Times New Roman", "Courier"],
+        "system_families": SYSTEM_FONTS.list_families(),
+    })
+
+
 @app.post("/api/doc/<doc_id>/page/<int:page_num>/edit")
 def edit_span(doc_id: str, page_num: int):
     session = DOC_STORE.get(doc_id)
@@ -169,7 +177,80 @@ def edit_span(doc_id: str, page_num: int):
     if not span_id or new_text is None:
         return jsonify({"error": "Missing span_id or new_text."}), 400
     try:
-        result = session.edit_span(page_num, span_id, str(new_text), anchor=anchor)
+        result = session.edit_span(
+            page_num,
+            span_id,
+            str(new_text),
+            anchor=anchor,
+            font_choice=payload.get("font_choice") or "__original__",
+            size=float(payload["size"]) if payload.get("size") is not None else None,
+            color_hex=payload.get("color_hex"),
+            bold=payload.get("bold"),
+            italic=payload.get("italic"),
+            underline=payload.get("underline"),
+            strike=payload.get("strike"),
+        )
+        result["page_data"] = session.get_page_spans(page_num)
+        return jsonify(result)
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.post("/api/doc/<doc_id>/page/<int:page_num>/duplicate")
+def duplicate_span(doc_id: str, page_num: int):
+    session = DOC_STORE.get(doc_id)
+    if not session:
+        return jsonify({"error": "Document session not found."}), 404
+    payload = request.get_json(silent=True) or {}
+    span_id = payload.get("span_id")
+    if not span_id:
+        return jsonify({"error": "Missing span_id."}), 400
+    try:
+        result = session.duplicate_span(
+            page_num=page_num,
+            span_id=span_id,
+            override_text=payload.get("override_text"),
+            font_choice=payload.get("font_choice") or "__original__",
+            size=float(payload["size"]) if payload.get("size") is not None else None,
+            color_hex=payload.get("color_hex"),
+            bold=payload.get("bold"),
+            italic=payload.get("italic"),
+            underline=payload.get("underline"),
+            strike=payload.get("strike"),
+        )
+        result["page_data"] = session.get_page_spans(page_num)
+        return jsonify(result)
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.post("/api/doc/<doc_id>/page/<int:page_num>/add")
+def add_text_to_page(doc_id: str, page_num: int):
+    session = DOC_STORE.get(doc_id)
+    if not session:
+        return jsonify({"error": "Document session not found."}), 404
+    payload = request.get_json(silent=True) or {}
+    text = payload.get("text")
+    x = payload.get("x")
+    y = payload.get("y")
+    if text is None or str(text).strip() == "" or x is None or y is None:
+        return jsonify({"error": "Missing text, x, or y."}), 400
+    try:
+        result = session.add_text(
+            page_num=page_num,
+            text=str(text),
+            x=float(x),
+            y=float(y),
+            font_choice=payload.get("font_choice") or "__default__",
+            size=float(payload.get("size") or 12.0),
+            color_hex=payload.get("color_hex") or "#18181b",
+            bold=bool(payload.get("bold", False)),
+            italic=bool(payload.get("italic", False)),
+            underline=bool(payload.get("underline", False)),
+            strike=bool(payload.get("strike", False)),
+            source_page_num=payload.get("source_page_num"),
+            source_font_key=payload.get("source_font_key"),
+        )
         result["page_data"] = session.get_page_spans(page_num)
         return jsonify(result)
     except Exception as exc:
