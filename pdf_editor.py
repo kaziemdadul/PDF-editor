@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import hashlib
 import json
 import math
@@ -22,6 +23,7 @@ from font_engine import (
     ResolvedFont,
     infer_font_styles,
     normalize_font_key,
+    patch_doc_tounicode_from_font,
     strip_subset_prefix,
 )
 
@@ -127,6 +129,139 @@ def _detect_span_decorations(
     return has_underline, has_strike, matched_rects
 
 
+_SHAPED_WIDTH_CACHE: Dict[Tuple[str, str, float, bool, bool], float] = {}
+_TEMP_FONT_DIR = os.path.join(tempfile.gettempdir(), "fontlock_shaped_fonts")
+os.makedirs(_TEMP_FONT_DIR, exist_ok=True)
+
+
+def _ensure_font_file_for_archive(r: dict) -> Optional[str]:
+    """Return a disk path to a TTF/OTF font file usable by pymupdf.Archive."""
+    fp = r.get("font_path")
+    if fp and os.path.isfile(fp):
+        return fp
+    buf = r.get("font_buffer")
+    if buf:
+        fhash = hashlib.sha1(buf).hexdigest()[:12]
+        out_path = os.path.join(_TEMP_FONT_DIR, f"f_{fhash}.ttf")
+        if not os.path.isfile(out_path):
+            with open(out_path, "wb") as f:
+                f.write(buf)
+        return out_path
+    return None
+
+
+def _measure_shaped_width(
+    text: str,
+    font_path: str,
+    size: float,
+    synth_bold: bool = False,
+    synth_italic: bool = False,
+) -> float:
+    """Measure exact HarfBuzz-shaped horizontal width in PDF points via PyMuPDF Story."""
+    if not text:
+        return 0.0
+    key = (font_path, text, round(size, 2), synth_bold, synth_italic)
+    if key in _SHAPED_WIDTH_CACHE:
+        return _SHAPED_WIDTH_CACHE[key]
+
+    try:
+        doc = pymupdf.open()
+        p = doc.new_page(width=2000, height=400)
+        arch = pymupdf.Archive(os.path.dirname(font_path))
+        fname = os.path.basename(font_path)
+        weight = "700" if synth_bold else "400"
+        fstyle = "italic" if synth_italic else "normal"
+        css = (
+            f"@font-face {{ font-family: 'FLShape'; src: url('{fname}'); font-weight: {weight}; font-style: {fstyle}; }} "
+            f"body {{ font-family: 'FLShape', sans-serif; font-size: {size:.2f}pt; font-weight: {weight}; font-style: {fstyle}; line-height: 1.2; margin: 0; white-space: pre; }}"
+        )
+        esc = html_lib.escape(text)
+        p.insert_htmlbox(pymupdf.Rect(10, 20, 1950, 200), f"<span>{esc}</span>", css=css, archive=arch)
+        rd = p.get_text("rawdict")
+        max_x = 10.0
+        for b in rd.get("blocks", []):
+            for l in b.get("lines", []):
+                for s in l.get("spans", []):
+                    sb = s.get("bbox")
+                    if sb:
+                        max_x = max(max_x, float(sb[2]))
+        doc.close()
+        w = max(0.0, max_x - 10.0)
+        if w <= 0.0:
+            pf = pymupdf.Font(fontfile=font_path)
+            w = pf.text_length(text, fontsize=size)
+    except Exception:
+        try:
+            pf = pymupdf.Font(fontfile=font_path)
+            w = pf.text_length(text, fontsize=size)
+        except Exception:
+            w = len(text) * size * 0.55
+
+    if len(_SHAPED_WIDTH_CACHE) > 2000:
+        _SHAPED_WIDTH_CACHE.clear()
+    _SHAPED_WIDTH_CACHE[key] = w
+    return w
+
+
+def _measure_run_width(r: dict, size: float) -> float:
+    """Return accurate advance width of a single run (using HarfBuzz when shaped)."""
+    if r.get("needs_shaping"):
+        fp = _ensure_font_file_for_archive(r)
+        if fp:
+            return _measure_shaped_width(
+                r["text"],
+                fp,
+                size,
+                bool(r.get("synth_bold")),
+                bool(r.get("synth_italic")),
+            )
+    return float(r["font"].text_length(r["text"], fontsize=size))
+
+
+def _insert_shaped_run(
+    page: pymupdf.Page,
+    r: dict,
+    start_x: float,
+    start_y: float,
+    size: float,
+    rgb: Tuple[float, float, float],
+) -> float:
+    """Insert complex-script (e.g., Bengali) text using HarfBuzz shaping via insert_htmlbox + GSUB ToUnicode."""
+    fp = _ensure_font_file_for_archive(r)
+    if not fp:
+        return 0.0
+
+    synth_bold = bool(r.get("synth_bold"))
+    synth_italic = bool(r.get("synth_italic"))
+    run_w = _measure_shaped_width(r["text"], fp, size, synth_bold, synth_italic)
+
+    r_i = max(0, min(255, round(rgb[0] * 255)))
+    g_i = max(0, min(255, round(rgb[1] * 255)))
+    b_i = max(0, min(255, round(rgb[2] * 255)))
+    hex_c = f"#{r_i:02x}{g_i:02x}{b_i:02x}"
+
+    arch = pymupdf.Archive(os.path.dirname(fp))
+    fname = os.path.basename(fp)
+    weight = "700" if synth_bold else "400"
+    fstyle = "italic" if synth_italic else "normal"
+    css = (
+        f"@font-face {{ font-family: 'FLShape'; src: url('{fname}'); font-weight: {weight}; font-style: {fstyle}; }} "
+        f"body {{ font-family: 'FLShape', sans-serif; font-size: {size:.2f}pt; color: {hex_c}; "
+        f"font-weight: {weight}; font-style: {fstyle}; line-height: 1.2; margin: 0; white-space: pre; }}"
+    )
+    esc = html_lib.escape(r["text"])
+    box_w = max(80.0, run_w + size * 2.0)
+    rect = pymupdf.Rect(
+        start_x,
+        start_y - 0.9 * size,
+        start_x + box_w,
+        start_y + size * 1.6,
+    )
+    page.insert_htmlbox(rect, f"<span>{esc}</span>", css=css, archive=arch, overlay=True)
+    patch_doc_tounicode_from_font(page.parent, fp)
+    return run_w
+
+
 def _insert_runs_and_decorations(
     page: pymupdf.Page,
     runs: List[dict],
@@ -147,6 +282,13 @@ def _insert_runs_and_decorations(
     registered_fonts: Dict[str, str] = {}
 
     for r in runs:
+        if r.get("needs_shaping") and not is_rotated and _ensure_font_file_for_archive(r):
+            run_w = _insert_shaped_run(page, r, cur_x, cur_y, size, rgb)
+            cur_x += dx * run_w
+            cur_y += dy * run_w
+            total_w += run_w
+            continue
+
         if r["builtin_name"]:
             fname = r["builtin_name"]
         else:
@@ -192,7 +334,7 @@ def _insert_runs_and_decorations(
                 morph=morph,
             )
 
-        run_w = r["font"].text_length(r["text"], fontsize=size)
+        run_w = _measure_run_width(r, size)
         cur_x += dx * run_w
         cur_y += dy * run_w
         total_w += run_w
@@ -208,7 +350,7 @@ def _insert_runs_and_decorations(
         if strike:
             s_off = -size * 0.28
             p1 = pymupdf.Point(start_x + nx * s_off, start_y + ny * s_off)
-            p2 = pymupdf.Point(start_x + dx * total_w + nx * s_off, start_y + dy * total_w + ny * s_off)
+            p2 = pymupdf.Point(start_x + dx * total_w + nx * s_off, start_y + dy * s_off)
             page.draw_line(p1, p2, color=rgb, width=line_w)
 
     return total_w
@@ -232,7 +374,9 @@ def _plan_segments(
     planned: List[dict] = []
     all_modes: set = set()
     all_missing: set = set()
+    all_unsupported: set = set()
     exact_all = True
+    bengali_used = False
     primary_label = primary_rf.pdf_name if primary_rf else strip_subset_prefix(orig_font_name)
     matched_sys: Optional[str] = None
     fallback_lbl: Optional[str] = None
@@ -268,8 +412,10 @@ def _plan_segments(
             "strike": seg_s,
         })
         exact_all = exact_all and bool(rep.get("exact_font_preserved"))
+        bengali_used = bengali_used or bool(rep.get("bengali_used"))
         all_modes.update(rep.get("modes_used") or [])
         all_missing.update(rep.get("missing_from_subset") or [])
+        all_unsupported.update(rep.get("unsupported_chars") or [])
         if rep.get("matched_system_font"):
             matched_sys = rep["matched_system_font"]
         if rep.get("fallback_font"):
@@ -277,15 +423,152 @@ def _plan_segments(
         if len(planned) == 1 and rep.get("primary_font"):
             primary_label = rep["primary_font"]
 
+    if all_unsupported:
+        font_status = "unsupported"
+        exact_all = False
+    elif exact_all:
+        font_status = "exact"
+    else:
+        font_status = "fallback"
+
     report = {
         "exact_font_preserved": exact_all,
+        "font_status": font_status,
         "primary_font": primary_label,
         "modes_used": sorted(all_modes),
         "missing_from_subset": sorted(all_missing),
+        "unsupported_chars": sorted(all_unsupported),
         "matched_system_font": matched_sys,
         "fallback_font": fallback_lbl,
+        "bengali_used": bengali_used,
     }
     return planned, report
+
+
+def _slice_runs_range(runs: List[dict], start_char: int, end_char: int) -> List[dict]:
+    """Slice a list of runs to character range [start_char, end_char)."""
+    out: List[dict] = []
+    pos = 0
+    for r in runs:
+        r_len = len(r["text"])
+        r_end = pos + r_len
+        ov_start = max(start_char, pos)
+        ov_end = min(end_char, r_end)
+        if ov_start < ov_end:
+            out.append({**r, "text": r["text"][ov_start - pos : ov_end - pos]})
+        pos = r_end
+    return out
+
+
+def _planned_to_lines(planned: List[dict], wrap_width: Optional[float] = None) -> List[List[dict]]:
+    """Split planned segments on newlines and optionally word-wrap within wrap_width."""
+    raw_lines: List[List[dict]] = [[]]
+    for seg in planned:
+        parts = seg["text"].split("\n")
+        for idx, part in enumerate(parts):
+            if idx > 0:
+                raw_lines.append([])
+            if part == "":
+                continue
+            start_char = sum(len(parts[i]) + 1 for i in range(idx))
+            end_char = start_char + len(part)
+            raw_lines[-1].append({
+                "text": part,
+                "runs": seg["runs"] if len(parts) == 1 else _slice_runs_range(seg["runs"], start_char, end_char),
+                "size": seg["size"],
+                "rgb": seg["rgb"],
+                "underline": seg["underline"],
+                "strike": seg["strike"],
+            })
+
+    if not wrap_width or wrap_width <= 12.0:
+        return raw_lines
+
+    wrapped_lines: List[List[dict]] = []
+    for line_segs in raw_lines:
+        if not line_segs:
+            wrapped_lines.append([])
+            continue
+        cur_line: List[dict] = []
+        cur_w = 0.0
+
+        for seg in line_segs:
+            text = seg["text"]
+            size = seg["size"]
+            # Tokenize preserving spaces so words stay intact
+            tokens: List[Tuple[str, int, int]] = []
+            i = 0
+            n = len(text)
+            while i < n:
+                j = i
+                if text[j] == " ":
+                    while j < n and text[j] == " ":
+                        j += 1
+                else:
+                    while j < n and text[j] != " ":
+                        j += 1
+                tokens.append((text[i:j], i, j))
+                i = j
+
+            for tok, t_start, t_end in tokens:
+                tok_runs = _slice_runs_range(seg["runs"], t_start, t_end)
+                tok_w = sum(_measure_run_width(r, size) for r in tok_runs)
+
+                # Drop leading space at start of wrapped line
+                if not cur_line and tok.strip() == "":
+                    continue
+
+                if cur_line and cur_w + tok_w > wrap_width:
+                    wrapped_lines.append(cur_line)
+                    cur_line = []
+                    cur_w = 0.0
+                    if tok.strip() == "":
+                        continue
+
+                # If a single token is wider than wrap_width, split by char
+                if not cur_line and tok_w > wrap_width and len(tok) > 1:
+                    c_idx = 0
+                    while c_idx < len(tok):
+                        sub_end = c_idx + 1
+                        while sub_end <= len(tok):
+                            sub_runs = _slice_runs_range(seg["runs"], t_start + c_idx, t_start + sub_end)
+                            sub_w = sum(_measure_run_width(r, size) for r in sub_runs)
+                            if sub_w > wrap_width and sub_end > c_idx + 1:
+                                sub_end -= 1
+                                break
+                            sub_end += 1
+                        sub_end = min(len(tok), max(c_idx + 1, sub_end))
+                        sub_runs = _slice_runs_range(seg["runs"], t_start + c_idx, t_start + sub_end)
+                        sub_w = sum(_measure_run_width(r, size) for r in sub_runs)
+                        cur_line.append({
+                            "text": tok[c_idx:sub_end],
+                            "runs": sub_runs,
+                            "size": size,
+                            "rgb": seg["rgb"],
+                            "underline": seg["underline"],
+                            "strike": seg["strike"],
+                        })
+                        cur_w += sub_w
+                        c_idx = sub_end
+                        if c_idx < len(tok):
+                            wrapped_lines.append(cur_line)
+                            cur_line = []
+                            cur_w = 0.0
+                else:
+                    cur_line.append({
+                        "text": tok,
+                        "runs": tok_runs,
+                        "size": size,
+                        "rgb": seg["rgb"],
+                        "underline": seg["underline"],
+                        "strike": seg["strike"],
+                    })
+                    cur_w += tok_w
+
+        if cur_line:
+            wrapped_lines.append(cur_line)
+
+    return wrapped_lines or [[]]
 
 
 def _render_planned_segments(
@@ -296,30 +579,13 @@ def _render_planned_segments(
     dx: float,
     dy: float,
     right_anchor_old_w: Optional[float] = None,
+    wrap_width: Optional[float] = None,
 ) -> None:
-    """Render planned rich-text segments sequentially along (dx, dy)."""
+    """Render planned rich-text segments sequentially along (dx, dy), optionally wrapped."""
     if not planned:
         return
 
-    # Split planned segments into lines on '\n' so single-line and multi-line both align cleanly
-    lines: List[List[dict]] = [[]]
-    for seg in planned:
-        parts = seg["text"].split("\n")
-        for idx, part in enumerate(parts):
-            if idx > 0:
-                lines.append([])
-            if part == "":
-                continue
-            # Slice runs proportionally or re-split run texts for this line part
-            lines[-1].append({
-                "text": part,
-                "runs": seg["runs"] if len(parts) == 1 else _slice_runs_for_line(seg["runs"], parts, idx),
-                "size": seg["size"],
-                "rgb": seg["rgb"],
-                "underline": seg["underline"],
-                "strike": seg["strike"],
-            })
-
+    lines = _planned_to_lines(planned, wrap_width=wrap_width)
     nx, ny = -dy, dx
     line_x, line_y = start_x, start_y
 
@@ -330,7 +596,7 @@ def _render_planned_segments(
             line_y += ny * line_h
 
         total_line_w = sum(
-            r["font"].text_length(r["text"], fontsize=seg["size"])
+            _measure_run_width(r, seg["size"])
             for seg in line_segs
             for r in seg["runs"]
         )
@@ -357,21 +623,174 @@ def _render_planned_segments(
             cur_y += dy * seg_w
 
 
-def _slice_runs_for_line(runs: List[dict], parts: List[str], target_idx: int) -> List[dict]:
-    """Slice run list corresponding to line index target_idx when text contained newlines."""
-    start_char = sum(len(parts[i]) + 1 for i in range(target_idx))
-    end_char = start_char + len(parts[target_idx])
-    out: List[dict] = []
-    pos = 0
-    for r in runs:
-        r_len = len(r["text"])
-        r_end = pos + r_len
-        ov_start = max(start_char, pos)
-        ov_end = min(end_char, r_end)
-        if ov_start < ov_end:
-            out.append({**r, "text": r["text"][ov_start - pos : ov_end - pos]})
-        pos = r_end
-    return out
+def _analyze_layout(
+    page: pymupdf.Page,
+    raw_spans: List[dict],
+    target_span: Optional[dict],
+    ox: float,
+    oy: float,
+    dx: float,
+    dy: float,
+    planned: List[dict],
+    anchor: str = "left",
+    box_width: Optional[float] = None,
+    auto_fit: bool = False,
+) -> Tuple[List[dict], dict]:
+    """Measure width/height, check neighbor/table/page collisions, and optionally auto-fit size."""
+    page_w = float(page.rect.width)
+    page_h = float(page.rect.height)
+    base_size = max(4.0, max((s["size"] for s in planned), default=12.0))
+    target_id = target_span["id"] if target_span else None
+
+    if target_span:
+        t_x0, t_y0, t_x1, t_y1 = target_span["bbox"]
+    else:
+        t_x0, t_y0, t_x1, t_y1 = ox, oy - base_size * 0.85, ox + 40.0, oy + base_size * 0.25
+
+    others = [s for s in raw_spans if s["id"] != target_id]
+
+    # Find nearest neighbor on the same horizontal line band
+    nearest_right_x: Optional[float] = None
+    nearest_left_x: Optional[float] = None
+    for o in others:
+        ox0, oy0, ox1, oy1 = o["bbox"]
+        v_overlap = min(t_y1, oy1) - max(t_y0, oy0)
+        if v_overlap > 1.5 or abs(o["origin"][1] - oy) < max(4.0, base_size * 0.45):
+            if ox0 >= ox + 4.0 and (nearest_right_x is None or ox0 < nearest_right_x):
+                nearest_right_x = ox0
+            if ox1 <= ox - 4.0 and (nearest_left_x is None or ox1 > nearest_left_x):
+                nearest_left_x = ox1
+
+    # Check page drawings (cards, table borders, vertical dividers)
+    container_right_x: Optional[float] = None
+    try:
+        for d in page.get_drawings():
+            dr = d.get("rect")
+            if not dr:
+                continue
+            for item in d.get("items") or []:
+                if item[0] == "re":
+                    rr = item[1]
+                    if rr.x0 <= ox + 2 and rr.x1 >= ox + 20 and rr.y0 <= oy <= rr.y1:
+                        if rr.x1 < page_w - 2:
+                            if container_right_x is None or rr.x1 < container_right_x:
+                                container_right_x = float(rr.x1)
+                elif item[0] == "l":
+                    p1, p2 = item[1], item[2]
+                    if abs(p1.x - p2.x) < 1.5:
+                        vx = float(p1.x)
+                        vy0, vy1 = min(p1.y, p2.y), max(p1.y, p2.y)
+                        if vx > ox + 8 and vy0 <= oy <= vy1:
+                            if container_right_x is None or vx < container_right_x:
+                                container_right_x = vx
+    except Exception:
+        pass
+
+    right_limits = [page_w - 14.0]
+    if container_right_x is not None:
+        right_limits.append(container_right_x - 8.0)
+    if anchor != "right" and nearest_right_x is not None:
+        right_limits.append(nearest_right_x - 10.0)
+
+    safe_right_x = min(right_limits)
+    if anchor == "right" and target_span:
+        right_edge = t_x1
+        left_limit = max(14.0, (nearest_left_x + 10.0) if nearest_left_x is not None else 14.0)
+        available_w = max(24.0, right_edge - left_limit)
+    else:
+        available_w = max(24.0, safe_right_x - ox)
+
+    eff_wrap_w = float(box_width) if (box_width is not None and box_width > 12.0) else None
+
+    def measure_lines(cand_planned: List[dict], wrap_w: Optional[float]) -> Tuple[float, float, int, float]:
+        lines = _planned_to_lines(cand_planned, wrap_width=wrap_w)
+        max_w = 0.0
+        total_h = 0.0
+        for idx, l_segs in enumerate(lines):
+            lw = sum(_measure_run_width(r, seg["size"]) for seg in l_segs for r in seg["runs"])
+            max_w = max(max_w, lw)
+            lh = max((s["size"] for s in l_segs), default=base_size)
+            total_h += lh if idx == 0 else lh * 1.28
+        return max_w, total_h, len(lines), lines[0] and sum(_measure_run_width(r, seg["size"]) for seg in lines[0] for r in seg["runs"]) or max_w
+
+    meas_w, meas_h, line_cnt, _ = measure_lines(planned, eff_wrap_w)
+
+    # Compute suggested Auto-Fit font size to fit within available_w on a single line (or box_width)
+    fit_target_w = eff_wrap_w if eff_wrap_w else available_w
+    suggested_fit_size: Optional[float] = None
+    if meas_w > available_w + 0.5 and not eff_wrap_w:
+        # Iteratively binary/ratio-scale to exact fitting size
+        ratio = available_w / max(1.0, meas_w)
+        cand_size = max(5.0, math.floor((base_size * ratio) * 2.0) / 2.0)
+        while cand_size > 5.0:
+            scale = cand_size / base_size
+            scaled = [{**s, "size": max(4.5, round(s["size"] * scale, 2))} for s in planned]
+            sw, _, _, _ = measure_lines(scaled, None)
+            if sw <= available_w:
+                break
+            cand_size = round(cand_size - 0.5, 1)
+        suggested_fit_size = cand_size
+
+    applied_size = base_size
+    if auto_fit and suggested_fit_size is not None and suggested_fit_size < base_size:
+        scale = suggested_fit_size / base_size
+        planned = [{**s, "size": max(4.5, round(s["size"] * scale, 2))} for s in planned]
+        applied_size = suggested_fit_size
+        meas_w, meas_h, line_cnt, _ = measure_lines(planned, eff_wrap_w)
+
+    # Projected bounding box
+    if anchor == "right" and target_span and line_cnt == 1:
+        proj_x1 = t_x1
+        proj_x0 = proj_x1 - meas_w
+    else:
+        proj_x0 = ox
+        proj_x1 = ox + meas_w
+
+    proj_y0 = oy - applied_size * 0.85
+    proj_y1 = proj_y0 + max(applied_size * 1.15, meas_h)
+    proj_bbox = [round(proj_x0, 2), round(proj_y0, 2), round(proj_x1, 2), round(proj_y1, 2)]
+
+    overflows_page = proj_x1 > page_w - 4.0 or proj_x0 < 4.0 or proj_y1 > page_h - 4.0
+    overflows_container = container_right_x is not None and proj_x1 > container_right_x - 2.0
+
+    overlaps_spans: List[dict] = []
+    vertical_overlaps: List[dict] = []
+    for o in others:
+        ox0, oy0, ox1, oy1 = o["bbox"]
+        # Shrink comparison slightly (1pt tolerance) so touching whitespace doesn't false-trigger
+        ix = min(proj_x1, ox1) - max(proj_x0, ox0)
+        iy = min(proj_y1, oy1) - max(proj_y0, oy0)
+        if ix > 1.5 and iy > 1.5:
+            item = {
+                "id": o["id"],
+                "text": o["text"],
+                "bbox": [round(v, 2) for v in o["bbox"]],
+            }
+            if line_cnt > 1 and oy0 > t_y1 - 2.0:
+                vertical_overlaps.append(item)
+            else:
+                overlaps_spans.append(item)
+
+    has_collision = bool(overflows_page or overflows_container or overlaps_spans or vertical_overlaps)
+
+    report = {
+        "measured_width": round(meas_w, 2),
+        "measured_height": round(meas_h, 2),
+        "available_width": round(available_w, 2),
+        "recommended_box_width": round(available_w, 1),
+        "container_right_x": round(container_right_x, 2) if container_right_x is not None else None,
+        "line_count": line_cnt,
+        "projected_bbox": proj_bbox,
+        "overflows_page": overflows_page,
+        "overflows_container": overflows_container,
+        "overlaps_spans": overlaps_spans,
+        "vertical_overlaps": vertical_overlaps,
+        "has_collision": has_collision,
+        "suggested_fit_size": suggested_fit_size,
+        "applied_size": round(applied_size, 2),
+        "wrapped": bool(eff_wrap_w is not None and line_cnt > 1),
+    }
+    return planned, report
 
 
 def _rects_intersect(a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]) -> bool:
@@ -528,14 +947,22 @@ class PdfSession:
     doc_id: str
     filename: str
     pdf_bytes: bytes
+    original_pdf_bytes: bytes = b""
     undo_stack: List[bytes] = field(default_factory=list)
     redo_stack: List[bytes] = field(default_factory=list)
     edit_history: List[dict] = field(default_factory=list)
     redo_history: List[dict] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
+    def __post_init__(self) -> None:
+        if not self.original_pdf_bytes:
+            self.original_pdf_bytes = self.pdf_bytes
+
     def open_doc(self) -> pymupdf.Document:
         return pymupdf.open(stream=self.pdf_bytes, filetype="pdf")
+
+    def open_original_doc(self) -> pymupdf.Document:
+        return pymupdf.open(stream=self.original_pdf_bytes or self.pdf_bytes, filetype="pdf")
 
     def get_doc_info(self) -> dict:
         doc = self.open_doc()
@@ -566,6 +993,15 @@ class PdfSession:
 
     def render_page_png(self, page_num: int, dpi: int = 150) -> bytes:
         doc = self.open_doc()
+        try:
+            page = doc[page_num]
+            pix = page.get_pixmap(dpi=dpi, alpha=False)
+            return pix.tobytes("png")
+        finally:
+            doc.close()
+
+    def render_original_page_png(self, page_num: int, dpi: int = 150) -> bytes:
+        doc = self.open_original_doc()
         try:
             page = doc[page_num]
             pix = page.get_pixmap(dpi=dpi, alpha=False)
@@ -638,7 +1074,10 @@ class PdfSession:
                         )
                         cps = sorted(rf.available_codepoints)
                         if rf.is_standard14 and rf.pymupdf_font is not None:
-                            cps = [cp for cp in range(32, 256) if rf.pymupdf_font.has_glyph(cp)]
+                            probe_cps = list(range(32, 256)) + [
+                                0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2026, 0x20AC, 0x2122
+                            ]
+                            cps = sorted({cp for cp in probe_cps if rf.pymupdf_font.has_glyph(cp)})
                         fonts_meta[font_key] = {
                             "font_key": font_key,
                             "name": rf.pdf_name or strip_subset_prefix(sp["font"]),
@@ -705,6 +1144,177 @@ class PdfSession:
         finally:
             doc.close()
 
+    def preflight_edit(
+        self,
+        page_num: int,
+        span_id: Optional[str] = None,
+        new_text: Optional[str] = None,
+        anchor: str = "left",
+        font_choice: str = "__original__",
+        size: Optional[float] = None,
+        color_hex: Optional[str] = None,
+        bold: Optional[bool] = None,
+        italic: Optional[bool] = None,
+        underline: Optional[bool] = None,
+        strike: Optional[bool] = None,
+        segments: Optional[List[dict]] = None,
+        box_width: Optional[float] = None,
+        auto_fit: bool = False,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        source_page_num: Optional[int] = None,
+        source_font_key: Optional[str] = None,
+    ) -> dict:
+        """Analyze font status, missing/unsupported chars, and layout overlaps without altering PDF."""
+        with self.lock:
+            doc = self.open_doc()
+            try:
+                page = doc[page_num]
+                raw_spans = _extract_raw_spans(page)
+                fm = PdfFontManager(doc)
+
+                if span_id:
+                    target = next((s for s in raw_spans if s["id"] == span_id), None)
+                    if target is None:
+                        raise ValueError(f"Span '{span_id}' not found on page {page_num + 1}.")
+                    resolved_text = "".join(str(seg.get("text") or "") for seg in segments) if segments else (
+                        target["text"] if new_text is None else new_text
+                    )
+                    orig_bold, orig_italic = infer_font_styles(target["font"], target["flags"])
+                    orig_u, orig_s, _ = _detect_span_decorations(page, target)
+                    eff_size = float(target["size"]) if size is None else max(4.0, min(144.0, float(size)))
+                    eff_hex = _color_int_to_hex(target["color"]) if not color_hex else color_hex.lower()
+                    eff_bold = orig_bold if bold is None else bool(bold)
+                    eff_italic = orig_italic if italic is None else bool(italic)
+                    eff_u = orig_u if underline is None else bool(underline)
+                    eff_s = orig_s if strike is None else bool(strike)
+                    primary_rf = fm.resolve_span_font(page, target["font"], target["text"], target["flags"])
+                    orig_font_name = target["font"]
+                    orig_flags = target["flags"]
+                    ox, oy = target["origin"]
+                    dx, dy = target["dir"]
+                    segs_in = segments if segments else [{
+                        "text": resolved_text,
+                        "font_choice": font_choice or "__original__",
+                        "size": eff_size,
+                        "color_hex": eff_hex,
+                        "bold": eff_bold,
+                        "italic": eff_italic,
+                        "underline": eff_u,
+                        "strike": eff_s,
+                    }]
+                else:
+                    target = None
+                    resolved_text = "".join(str(seg.get("text") or "") for seg in segments) if segments else (new_text or "")
+                    eff_size = max(4.0, min(144.0, float(size or 12.0)))
+                    eff_hex = (color_hex or "#18181b").lower()
+                    eff_bold = bool(bold)
+                    eff_italic = bool(italic)
+                    eff_u = bool(underline)
+                    eff_s = bool(strike)
+                    primary_rf = None
+                    orig_font_name = "Helvetica"
+                    orig_flags = 0
+                    eff_choice = font_choice or "__default__"
+                    if source_font_key and eff_choice == "__original__":
+                        src_p = doc[source_page_num] if (source_page_num is not None and 0 <= source_page_num < len(doc)) else page
+                        primary_rf = fm.resolve_font_by_key(src_p, source_font_key)
+                        if primary_rf:
+                            orig_font_name = primary_rf.pdf_name
+                            orig_flags = primary_rf.flags
+                    elif eff_choice == "__default__":
+                        page_fonts = page.get_fonts(full=True)
+                        if page_fonts:
+                            f0 = page_fonts[0]
+                            primary_rf = fm.get_resolved_font(f0[0], f0[3], 0)
+                            if primary_rf:
+                                eff_choice = "__original__"
+                                orig_font_name = primary_rf.pdf_name
+                                orig_flags = primary_rf.flags
+                        if eff_choice == "__default__":
+                            eff_choice = "std:Helvetica"
+                    ox = float(x if x is not None else 60.0)
+                    oy = float(y if y is not None else 80.0)
+                    dx, dy = 1.0, 0.0
+                    segs_in = segments if segments else [{
+                        "text": resolved_text,
+                        "font_choice": eff_choice,
+                        "size": eff_size,
+                        "color_hex": eff_hex,
+                        "bold": eff_bold,
+                        "italic": eff_italic,
+                        "underline": eff_u,
+                        "strike": eff_s,
+                    }]
+                    for s in segs_in:
+                        if s.get("font_choice") == "__default__":
+                            s["font_choice"] = eff_choice
+
+                if resolved_text == "":
+                    return {
+                        "font_report": {
+                            "exact_font_preserved": True,
+                            "font_status": "exact",
+                            "primary_font": primary_rf.pdf_name if primary_rf else strip_subset_prefix(orig_font_name),
+                            "modes_used": [],
+                            "missing_from_subset": [],
+                            "unsupported_chars": [],
+                            "matched_system_font": None,
+                            "fallback_font": None,
+                            "bengali_used": False,
+                        },
+                        "layout_report": {
+                            "measured_width": 0.0,
+                            "measured_height": 0.0,
+                            "available_width": float(page.rect.width),
+                            "recommended_box_width": float(page.rect.width),
+                            "line_count": 0,
+                            "projected_bbox": [0, 0, 0, 0],
+                            "overflows_page": False,
+                            "overflows_container": False,
+                            "overlaps_spans": [],
+                            "vertical_overlaps": [],
+                            "has_collision": False,
+                            "suggested_fit_size": None,
+                            "applied_size": eff_size,
+                            "wrapped": False,
+                        },
+                    }
+
+                planned, font_report = _plan_segments(
+                    fm=fm,
+                    page=page,
+                    primary_rf=primary_rf,
+                    orig_font_name=orig_font_name,
+                    orig_flags=orig_flags,
+                    segments_in=segs_in,
+                    default_size=eff_size,
+                    default_hex=eff_hex,
+                    default_bold=eff_bold,
+                    default_italic=eff_italic,
+                    default_underline=eff_u,
+                    default_strike=eff_s,
+                )
+                _planned_out, layout_report = _analyze_layout(
+                    page=page,
+                    raw_spans=raw_spans,
+                    target_span=target,
+                    ox=ox,
+                    oy=oy,
+                    dx=dx,
+                    dy=dy,
+                    planned=planned,
+                    anchor=anchor,
+                    box_width=box_width,
+                    auto_fit=auto_fit,
+                )
+                return {
+                    "font_report": font_report,
+                    "layout_report": layout_report,
+                }
+            finally:
+                doc.close()
+
     def edit_span(
         self,
         page_num: int,
@@ -719,6 +1329,8 @@ class PdfSession:
         underline: Optional[bool] = None,
         strike: Optional[bool] = None,
         segments: Optional[List[dict]] = None,
+        box_width: Optional[float] = None,
+        auto_fit: bool = False,
     ) -> dict:
         return self._replace_span_text(
             page_num=page_num,
@@ -735,6 +1347,8 @@ class PdfSession:
             underline=underline,
             strike=strike,
             segments=segments,
+            box_width=box_width,
+            auto_fit=auto_fit,
         )
 
     def move_span(
@@ -769,6 +1383,8 @@ class PdfSession:
         underline: Optional[bool] = None,
         strike: Optional[bool] = None,
         segments: Optional[List[dict]] = None,
+        box_width: Optional[float] = None,
+        auto_fit: bool = False,
     ) -> dict:
         with self.lock:
             doc = self.open_doc()
@@ -819,6 +1435,8 @@ class PdfSession:
                         or eff_italic != orig_italic
                         or eff_u != orig_u
                         or eff_s != orig_s
+                        or box_width is not None
+                        or auto_fit
                     )
 
                 if (
@@ -831,10 +1449,13 @@ class PdfSession:
                         "changed": False,
                         "font_report": {
                             "exact_font_preserved": True,
+                            "font_status": "exact",
                             "primary_font": strip_subset_prefix(target["font"]),
                             "modes_used": ["unchanged"],
                             "missing_from_subset": [],
+                            "unsupported_chars": [],
                         },
+                        "layout_report": None,
                     }
 
                 # Collect all non-target character bboxes so redaction never clips neighbors
@@ -852,12 +1473,16 @@ class PdfSession:
                 planned: List[dict] = []
                 font_report: dict = {
                     "exact_font_preserved": True,
+                    "font_status": "exact",
                     "primary_font": primary_rf.pdf_name if primary_rf else strip_subset_prefix(target["font"]),
                     "modes_used": [],
                     "missing_from_subset": [],
+                    "unsupported_chars": [],
                     "matched_system_font": None,
                     "fallback_font": None,
+                    "bengali_used": False,
                 }
+                layout_report: Optional[dict] = None
                 if resolved_text != "":
                     planned, font_report = _plan_segments(
                         fm=fm,
@@ -872,6 +1497,21 @@ class PdfSession:
                         default_italic=eff_italic,
                         default_underline=eff_u,
                         default_strike=eff_s,
+                    )
+                    ox_chk, oy_chk = target["origin"]
+                    dx_chk, dy_chk = target["dir"]
+                    planned, layout_report = _analyze_layout(
+                        page=page,
+                        raw_spans=raw_spans,
+                        target_span=target,
+                        ox=ox_chk + delta_x,
+                        oy=oy_chk + delta_y,
+                        dx=dx_chk,
+                        dy=dy_chk,
+                        planned=planned,
+                        anchor=anchor if not is_move else "left",
+                        box_width=box_width,
+                        auto_fit=auto_fit,
                     )
 
                 # Surgical per-character redaction removing ONLY the target span's glyphs
@@ -919,6 +1559,7 @@ class PdfSession:
                         dx=dx,
                         dy=dy,
                         right_anchor_old_w=right_old_w,
+                        wrap_width=box_width,
                     )
 
                 new_bytes = doc.tobytes(garbage=2, deflate=True)
@@ -930,14 +1571,18 @@ class PdfSession:
                     "page_num": page_num,
                     "old_text": old_text,
                     "new_text": resolved_text,
-                    "font": font_report["primary_font"],
+                    "font": font_report.get("fallback_font") or font_report["primary_font"],
                     "exact_font_preserved": font_report["exact_font_preserved"],
+                    "font_status": font_report.get("font_status", "exact"),
+                    "unsupported_chars": font_report.get("unsupported_chars", []),
+                    "has_collision": bool(layout_report and layout_report.get("has_collision")),
                     "moved": is_move,
                 })
                 DOC_STORE.persist(self)
                 return {
                     "changed": True,
                     "font_report": font_report,
+                    "layout_report": layout_report,
                     "can_undo": len(self.undo_stack) > 0,
                     "can_redo": len(self.redo_stack) > 0,
                     "edit_count": len(self.edit_history),
@@ -1081,6 +1726,8 @@ class PdfSession:
         source_page_num: Optional[int] = None,
         source_font_key: Optional[str] = None,
         segments: Optional[List[dict]] = None,
+        box_width: Optional[float] = None,
+        auto_fit: bool = False,
     ) -> dict:
         """Add brand-new text anywhere on a PDF page with chosen font and per-segment styling."""
         resolved_text = "".join(str(s.get("text") or "") for s in segments) if segments else text
@@ -1091,6 +1738,7 @@ class PdfSession:
             doc = self.open_doc()
             try:
                 page = doc[page_num]
+                raw_spans = _extract_raw_spans(page)
                 fm = PdfFontManager(doc)
                 eff_size = max(4.0, min(144.0, float(size)))
                 eff_hex = color_hex or "#18181b"
@@ -1128,7 +1776,6 @@ class PdfSession:
                     "underline": bool(underline),
                     "strike": bool(strike),
                 }]
-                # Replace '__default__' inside segments if any
                 for s in segs_in:
                     if s.get("font_choice") == "__default__":
                         s["font_choice"] = eff_choice
@@ -1153,6 +1800,20 @@ class PdfSession:
                 ox = max(6.0, min(page_w - 12.0, float(x)))
                 oy = max(eff_size, min(page_h - 6.0, float(y)))
 
+                planned, layout_report = _analyze_layout(
+                    page=page,
+                    raw_spans=raw_spans,
+                    target_span=None,
+                    ox=ox,
+                    oy=oy,
+                    dx=1.0,
+                    dy=0.0,
+                    planned=planned,
+                    anchor="left",
+                    box_width=box_width,
+                    auto_fit=auto_fit,
+                )
+
                 _render_planned_segments(
                     page=page,
                     planned=planned,
@@ -1160,6 +1821,7 @@ class PdfSession:
                     start_y=oy,
                     dx=1.0,
                     dy=0.0,
+                    wrap_width=box_width,
                 )
 
                 new_bytes = doc.tobytes(garbage=2, deflate=True)
@@ -1171,8 +1833,11 @@ class PdfSession:
                     "page_num": page_num,
                     "old_text": "(Added text)",
                     "new_text": resolved_text,
-                    "font": font_report["primary_font"],
+                    "font": font_report.get("fallback_font") or font_report["primary_font"],
                     "exact_font_preserved": font_report["exact_font_preserved"],
+                    "font_status": font_report.get("font_status", "exact"),
+                    "unsupported_chars": font_report.get("unsupported_chars", []),
+                    "has_collision": bool(layout_report and layout_report.get("has_collision")),
                     "moved": False,
                 })
                 DOC_STORE.persist(self)
@@ -1181,9 +1846,227 @@ class PdfSession:
                     "new_origin": [round(ox, 3), round(oy, 3)],
                     "new_text": resolved_text,
                     "font_report": font_report,
+                    "layout_report": layout_report,
                     "can_undo": len(self.undo_stack) > 0,
                     "can_redo": len(self.redo_stack) > 0,
                     "edit_count": len(self.edit_history),
+                }
+            finally:
+                doc.close()
+
+    def find_and_replace(
+        self,
+        query: str,
+        replace_text: str = "",
+        page_num: Optional[int] = None,
+        match_case: bool = False,
+        apply_changes: bool = False,
+    ) -> dict:
+        """Preview or apply Find & Replace across one page or all pages."""
+        if not query:
+            return {"matches": [], "replaced_count": 0}
+
+        with self.lock:
+            doc = self.open_doc()
+            try:
+                pages_to_scan = [page_num] if (page_num is not None and 0 <= page_num < len(doc)) else list(range(len(doc)))
+                matches: List[dict] = []
+                replaced_count = 0
+                q_cmp = query if match_case else query.lower()
+
+                for p_idx in pages_to_scan:
+                    page = doc[p_idx]
+                    raw_spans = _extract_raw_spans(page)
+                    fm = PdfFontManager(doc)
+                    # Collect replacement targets on this page
+                    targets: List[Tuple[dict, str]] = []
+                    for sp in raw_spans:
+                        txt = sp["text"]
+                        hay = txt if match_case else txt.lower()
+                        if q_cmp not in hay:
+                            continue
+                        if match_case:
+                            new_txt = txt.replace(query, replace_text)
+                        else:
+                            import re as _re
+                            new_txt = _re.sub(_re.escape(query), lambda _m: replace_text, txt, flags=_re.IGNORECASE)
+                        matches.append({
+                            "page_num": p_idx,
+                            "span_id": sp["id"],
+                            "text": txt,
+                            "preview_text": new_txt,
+                            "font": strip_subset_prefix(sp["font"]),
+                            "bbox": [round(v, 2) for v in sp["bbox"]],
+                        })
+                        if apply_changes and new_txt != txt:
+                            targets.append((sp, new_txt))
+
+                    if apply_changes and targets:
+                        # Process from bottom/right safely by re-extracting or redacting all matched targets cleanly
+                        other_char_bboxes: List[Tuple[float, float, float, float]] = []
+                        target_ids = {sp["id"] for sp, _ in targets}
+                        for s in raw_spans:
+                            if s["id"] not in target_ids:
+                                other_char_bboxes.extend(s["char_bboxes"])
+
+                        planned_list = []
+                        dec_all: List[pymupdf.Rect] = []
+                        for sp, new_txt in targets:
+                            primary_rf = fm.resolve_span_font(page, sp["font"], sp["text"], sp["flags"])
+                            orig_b, orig_i = infer_font_styles(sp["font"], sp["flags"])
+                            orig_u, orig_s, dec_rects = _detect_span_decorations(page, sp)
+                            dec_all.extend(dec_rects)
+                            for cb in sp["char_bboxes"]:
+                                sr = _find_safe_redact_rect(cb, other_char_bboxes)
+                                if sr is not None:
+                                    page.add_redact_annot(sr, fill=False)
+                            if new_txt != "":
+                                pl, rep = _plan_segments(
+                                    fm=fm,
+                                    page=page,
+                                    primary_rf=primary_rf,
+                                    orig_font_name=sp["font"],
+                                    orig_flags=sp["flags"],
+                                    segments_in=[{
+                                        "text": new_txt,
+                                        "font_choice": "__original__",
+                                        "size": sp["size"],
+                                        "color_hex": _color_int_to_hex(sp["color"]),
+                                        "bold": orig_b,
+                                        "italic": orig_i,
+                                        "underline": orig_u,
+                                        "strike": orig_s,
+                                    }],
+                                    default_size=sp["size"],
+                                    default_hex=_color_int_to_hex(sp["color"]),
+                                    default_bold=orig_b,
+                                    default_italic=orig_i,
+                                    default_underline=orig_u,
+                                    default_strike=orig_s,
+                                )
+                                planned_list.append((sp, pl, rep, new_txt))
+                            else:
+                                planned_list.append((sp, [], {"primary_font": strip_subset_prefix(sp["font"]), "exact_font_preserved": True, "font_status": "exact"}, ""))
+
+                        page.apply_redactions(
+                            images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                            graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                        )
+                        if dec_all:
+                            for dr in dec_all:
+                                page.add_redact_annot(dr, fill=False)
+                            page.apply_redactions(
+                                text=pymupdf.PDF_REDACT_TEXT_NONE,
+                                images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                                graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
+                            )
+                        for sp, pl, rep, new_txt in planned_list:
+                            if pl:
+                                _render_planned_segments(
+                                    page=page,
+                                    planned=pl,
+                                    start_x=sp["origin"][0],
+                                    start_y=sp["origin"][1],
+                                    dx=sp["dir"][0],
+                                    dy=sp["dir"][1],
+                                )
+                            replaced_count += 1
+                            self.edit_history.append({
+                                "page_num": p_idx,
+                                "old_text": sp["text"],
+                                "new_text": new_txt,
+                                "font": rep.get("fallback_font") or rep["primary_font"],
+                                "exact_font_preserved": rep.get("exact_font_preserved", True),
+                                "font_status": rep.get("font_status", "exact"),
+                                "unsupported_chars": rep.get("unsupported_chars", []),
+                                "has_collision": False,
+                                "moved": False,
+                            })
+
+                if apply_changes and replaced_count > 0:
+                    new_bytes = doc.tobytes(garbage=2, deflate=True)
+                    self.undo_stack.append(self.pdf_bytes)
+                    self.redo_stack.clear()
+                    self.redo_history.clear()
+                    self.pdf_bytes = new_bytes
+                    DOC_STORE.persist(self)
+
+                return {
+                    "matches": matches,
+                    "replaced_count": replaced_count,
+                    "can_undo": len(self.undo_stack) > 0,
+                    "can_redo": len(self.redo_stack) > 0,
+                    "edit_count": len(self.edit_history),
+                }
+            finally:
+                doc.close()
+
+    def pre_download_audit(self) -> dict:
+        """Scan document pages and edit history for overlaps, page overflows, fallback fonts, or unsupported chars."""
+        with self.lock:
+            doc = self.open_doc()
+            try:
+                issues: List[dict] = []
+                overlap_count = 0
+                overflow_count = 0
+                fallback_count = 0
+                unsupported_count = 0
+
+                # Check edit history for fallback / unsupported edits
+                for idx, ed in enumerate(self.edit_history):
+                    if ed.get("unsupported_chars"):
+                        unsupported_count += 1
+                        issues.append({
+                            "kind": "unsupported",
+                            "page_num": ed.get("page_num", 0),
+                            "text": ed.get("new_text", ""),
+                            "detail": f"Unsupported characters: {', '.join(ed['unsupported_chars'])}",
+                        })
+                    elif ed.get("font_status") == "fallback" or ed.get("exact_font_preserved") is False:
+                        fallback_count += 1
+                        issues.append({
+                            "kind": "fallback",
+                            "page_num": ed.get("page_num", 0),
+                            "text": ed.get("new_text", ""),
+                            "detail": f"Used fallback font \"{ed.get('font', 'Fallback')}\" instead of original PDF font.",
+                        })
+
+                # Scan current geometry across pages for out-of-bounds or overlapping edited spans
+                for p_idx in range(len(doc)):
+                    page = doc[p_idx]
+                    pw, ph = float(page.rect.width), float(page.rect.height)
+                    raw_spans = _extract_raw_spans(page)
+                    for i, a in enumerate(raw_spans):
+                        ax0, ay0, ax1, ay1 = a["bbox"]
+                        if ax1 > pw - 2.0 or ax0 < 0.0 or ay1 > ph - 2.0:
+                            overflow_count += 1
+                            issues.append({
+                                "kind": "overflow",
+                                "page_num": p_idx,
+                                "text": a["text"],
+                                "detail": f"Text extends beyond page bounds (x={round(ax1,1)}pt / {round(pw,1)}pt).",
+                            })
+                        for b in raw_spans[i + 1 :]:
+                            bx0, by0, bx1, by1 = b["bbox"]
+                            ix = min(ax1, bx1) - max(ax0, bx0)
+                            iy = min(ay1, by1) - max(ay0, by0)
+                            if ix > 3.0 and iy > 3.0:
+                                overlap_count += 1
+                                issues.append({
+                                    "kind": "overlap",
+                                    "page_num": p_idx,
+                                    "text": f"{a['text']}  ↔  {b['text']}",
+                                    "detail": "Two text regions overlap each other on the page.",
+                                })
+
+                return {
+                    "clean": len(issues) == 0,
+                    "total_issues": len(issues),
+                    "unsupported_count": unsupported_count,
+                    "fallback_count": fallback_count,
+                    "overlap_count": overlap_count,
+                    "overflow_count": overflow_count,
+                    "issues": issues[:25],
                 }
             finally:
                 doc.close()
@@ -1240,6 +2123,10 @@ class DocumentStore:
             os.makedirs(sdir, exist_ok=True)
             with open(os.path.join(sdir, "current.pdf"), "wb") as f:
                 f.write(session.pdf_bytes)
+            orig_path = os.path.join(sdir, "original.pdf")
+            if not os.path.isfile(orig_path) and session.original_pdf_bytes:
+                with open(orig_path, "wb") as f:
+                    f.write(session.original_pdf_bytes)
             with open(os.path.join(sdir, "meta.json"), "w", encoding="utf-8") as f:
                 json.dump({
                     "doc_id": session.doc_id,
@@ -1248,6 +2135,16 @@ class DocumentStore:
                 }, f)
         except Exception:
             pass
+
+    def delete(self, doc_id: str) -> bool:
+        with self._lock:
+            existed = doc_id in self._sessions
+            self._sessions.pop(doc_id, None)
+        sdir = self._session_dir(doc_id)
+        if os.path.isdir(sdir):
+            shutil.rmtree(sdir, ignore_errors=True)
+            existed = True
+        return existed
 
     def _cleanup_old_sessions(self, max_age_seconds: int = 12 * 3600) -> None:
         cutoff = time.time() - max_age_seconds
@@ -1265,9 +2162,17 @@ class DocumentStore:
         if len(test_doc) == 0:
             test_doc.close()
             raise ValueError("PDF has no pages.")
+        if getattr(test_doc, "needs_pass", False):
+            test_doc.close()
+            raise ValueError("Password-protected PDFs are not supported yet.")
         test_doc.close()
 
-        session = PdfSession(doc_id=doc_id, filename=filename, pdf_bytes=pdf_bytes)
+        session = PdfSession(
+            doc_id=doc_id,
+            filename=filename,
+            pdf_bytes=pdf_bytes,
+            original_pdf_bytes=pdf_bytes,
+        )
         with self._lock:
             self._sessions[doc_id] = session
         self.persist(session)
@@ -1282,17 +2187,23 @@ class DocumentStore:
         # Attempt restore from temp-disk persistence if server restarted
         sdir = self._session_dir(doc_id)
         pdf_path = os.path.join(sdir, "current.pdf")
+        orig_path = os.path.join(sdir, "original.pdf")
         meta_path = os.path.join(sdir, "meta.json")
         if os.path.isfile(pdf_path) and os.path.isfile(meta_path):
             try:
                 with open(pdf_path, "rb") as f:
                     pdf_bytes = f.read()
+                orig_bytes = pdf_bytes
+                if os.path.isfile(orig_path):
+                    with open(orig_path, "rb") as f:
+                        orig_bytes = f.read()
                 with open(meta_path, "r", encoding="utf-8") as f:
                     meta = json.load(f)
                 session = PdfSession(
                     doc_id=meta["doc_id"],
                     filename=meta["filename"],
                     pdf_bytes=pdf_bytes,
+                    original_pdf_bytes=orig_bytes,
                     edit_history=meta.get("edit_history", []),
                 )
                 with self._lock:

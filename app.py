@@ -143,6 +143,23 @@ def page_image(doc_id: str, page_num: int):
         return jsonify({"error": "Page out of range."}), 404
 
 
+@app.get("/api/doc/<doc_id>/page/<int:page_num>/original-image")
+def original_page_image(doc_id: str, page_num: int):
+    session = DOC_STORE.get(doc_id)
+    if not session:
+        return jsonify({"error": "Document session not found."}), 404
+    dpi = max(72, min(300, int(request.args.get("dpi", 150))))
+    try:
+        png = session.render_original_page_png(page_num, dpi=dpi)
+        return Response(
+            png,
+            mimetype="image/png",
+            headers={"Cache-Control": "no-store"},
+        )
+    except IndexError:
+        return jsonify({"error": "Page out of range."}), 404
+
+
 @app.get("/api/doc/<doc_id>/page/<int:page_num>/spans")
 def page_spans(doc_id: str, page_num: int):
     session = DOC_STORE.get(doc_id)
@@ -159,10 +176,48 @@ def page_spans(doc_id: str, page_num: int):
 
 @app.get("/api/fonts")
 def list_available_fonts():
+    all_families = SYSTEM_FONTS.list_families()
+    bengali_fonts = [
+        fam for fam in ("Noto Sans Bengali", "Noto Serif Bengali", "Nirmala UI", "SolaimanLipi", "Rupali")
+        if fam in all_families
+    ]
     return jsonify({
         "standard_fonts": ["Helvetica", "Times New Roman", "Courier"],
-        "system_families": SYSTEM_FONTS.list_families(),
+        "bengali_fonts": bengali_fonts,
+        "system_families": all_families,
     })
+
+
+@app.post("/api/doc/<doc_id>/page/<int:page_num>/preflight")
+def preflight_span(doc_id: str, page_num: int):
+    session = DOC_STORE.get(doc_id)
+    if not session:
+        return jsonify({"error": "Document session not found."}), 404
+    payload = request.get_json(silent=True) or {}
+    try:
+        result = session.preflight_edit(
+            page_num=page_num,
+            span_id=payload.get("span_id"),
+            new_text=payload.get("new_text"),
+            anchor=payload.get("anchor", "left"),
+            font_choice=payload.get("font_choice") or "__original__",
+            size=float(payload["size"]) if payload.get("size") is not None else None,
+            color_hex=payload.get("color_hex"),
+            bold=payload.get("bold"),
+            italic=payload.get("italic"),
+            underline=payload.get("underline"),
+            strike=payload.get("strike"),
+            segments=payload.get("segments") if isinstance(payload.get("segments"), list) else None,
+            box_width=float(payload["box_width"]) if payload.get("box_width") else None,
+            auto_fit=bool(payload.get("auto_fit", False)),
+            x=float(payload["x"]) if payload.get("x") is not None else None,
+            y=float(payload["y"]) if payload.get("y") is not None else None,
+            source_page_num=payload.get("source_page_num"),
+            source_font_key=payload.get("source_font_key"),
+        )
+        return jsonify(result)
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 400
 
 
 @app.post("/api/doc/<doc_id>/page/<int:page_num>/edit")
@@ -191,6 +246,8 @@ def edit_span(doc_id: str, page_num: int):
             underline=payload.get("underline"),
             strike=payload.get("strike"),
             segments=segments if isinstance(segments, list) else None,
+            box_width=float(payload["box_width"]) if payload.get("box_width") else None,
+            auto_fit=bool(payload.get("auto_fit", False)),
         )
         result["page_data"] = session.get_page_spans(page_num)
         return jsonify(result)
@@ -257,11 +314,59 @@ def add_text_to_page(doc_id: str, page_num: int):
             source_page_num=payload.get("source_page_num"),
             source_font_key=payload.get("source_font_key"),
             segments=segments if isinstance(segments, list) else None,
+            box_width=float(payload["box_width"]) if payload.get("box_width") else None,
+            auto_fit=bool(payload.get("auto_fit", False)),
         )
         result["page_data"] = session.get_page_spans(page_num)
         return jsonify(result)
     except Exception as exc:
         return jsonify({"error": str(exc)}), 400
+
+
+@app.post("/api/doc/<doc_id>/find-replace")
+def find_replace_doc(doc_id: str):
+    session = DOC_STORE.get(doc_id)
+    if not session:
+        return jsonify({"error": "Document session not found."}), 404
+    payload = request.get_json(silent=True) or {}
+    query = str(payload.get("query") or "")
+    replace_text = str(payload.get("replace_text") or "")
+    scope = payload.get("scope", "current")
+    current_page = int(payload.get("page_num", 0))
+    target_page = current_page if scope == "current" else None
+    match_case = bool(payload.get("match_case", False))
+    apply_changes = bool(payload.get("apply", False))
+    try:
+        res = session.find_and_replace(
+            query=query,
+            replace_text=replace_text,
+            page_num=target_page,
+            match_case=match_case,
+            apply_changes=apply_changes,
+        )
+        if apply_changes and res.get("replaced_count", 0) > 0:
+            res["page_data"] = session.get_page_spans(current_page)
+            res["doc_info"] = session.get_doc_info()
+        return jsonify(res)
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.get("/api/doc/<doc_id>/audit")
+def audit_doc_before_download(doc_id: str):
+    session = DOC_STORE.get(doc_id)
+    if not session:
+        return jsonify({"error": "Document session not found."}), 404
+    try:
+        return jsonify(session.pre_download_audit())
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.post("/api/doc/<doc_id>/delete")
+def delete_doc_session(doc_id: str):
+    deleted = DOC_STORE.delete(doc_id)
+    return jsonify({"ok": deleted})
 
 
 @app.post("/api/doc/<doc_id>/page/<int:page_num>/move")

@@ -54,6 +54,117 @@ WIN_ANSI_HIGH = {
 }
 
 
+BUNDLED_FONTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+
+
+def is_bengali_char(ch: str) -> bool:
+    cp = ord(ch)
+    return 0x0980 <= cp <= 0x09FF
+
+
+def needs_complex_shaping(text: str) -> bool:
+    """Return True if text contains Indic/Bengali characters requiring HarfBuzz OpenType shaping."""
+    for ch in text:
+        cp = ord(ch)
+        if 0x0900 <= cp <= 0x0DFF:
+            return True
+    return False
+
+
+_BENGALI_GSUB_CACHE: Dict[str, List[Tuple[int, str]]] = {}
+
+
+def get_bengali_tounicode_extras(font_path: str) -> List[Tuple[int, str]]:
+    """Compute (gid, unicode_str) mappings for GSUB-substituted Bengali glyphs via fontTools."""
+    if not font_path or not os.path.isfile(font_path):
+        return []
+    if font_path in _BENGALI_GSUB_CACHE:
+        return _BENGALI_GSUB_CACHE[font_path]
+    extras: List[Tuple[int, str]] = []
+    try:
+        tt = TTFont(font_path)
+        cmap = tt.getBestCmap() or {}
+        g_to_u: Dict[str, str] = {gn: chr(cp) for cp, gn in cmap.items()}
+        cmap_gnames = set(g_to_u.keys())
+        gorder = tt.getGlyphOrder()
+        if "GSUB" in tt:
+            gsub = tt["GSUB"].table
+            bn_lookup_idxs: Set[int] = set()
+            if gsub.ScriptList:
+                for sr in gsub.ScriptList.ScriptRecord:
+                    if sr.ScriptTag in ("beng", "bng2"):
+                        langs = ([sr.Script.DefaultLangSys] if sr.Script.DefaultLangSys else []) + [
+                            r.LangSys for r in sr.Script.LangSysRecord if r.LangSys
+                        ]
+                        for lr in langs:
+                            if lr.ReqFeatureIndex != 0xFFFF:
+                                bn_lookup_idxs.update(
+                                    gsub.FeatureList.FeatureRecord[lr.ReqFeatureIndex].Feature.LookupListIndex
+                                )
+                            for fi in lr.FeatureIndex:
+                                bn_lookup_idxs.update(
+                                    gsub.FeatureList.FeatureRecord[fi].Feature.LookupListIndex
+                                )
+            for _pass in range(6):
+                changed = False
+                for li in sorted(bn_lookup_idxs):
+                    lookup = gsub.LookupList.Lookup[li]
+                    for sub in lookup.SubTable:
+                        st = sub.ExtSubTable if lookup.LookupType == 7 else sub
+                        lt = sub.ExtensionLookupType if lookup.LookupType == 7 else lookup.LookupType
+                        if lt == 1 and hasattr(st, "mapping"):
+                            for inp, out in st.mapping.items():
+                                if out not in g_to_u and inp in g_to_u:
+                                    g_to_u[out] = g_to_u[inp]
+                                    changed = True
+                        elif lt == 4 and hasattr(st, "ligatures"):
+                            for first, ligs in st.ligatures.items():
+                                if first not in g_to_u:
+                                    continue
+                                for lig in ligs:
+                                    if lig.LigGlyph not in g_to_u and all(c in g_to_u for c in lig.Component):
+                                        g_to_u[lig.LigGlyph] = g_to_u[first] + "".join(
+                                            g_to_u[c] for c in lig.Component
+                                        )
+                                        changed = True
+                if not changed:
+                    break
+        for gid, gn in enumerate(gorder):
+            if gn in g_to_u and (gn not in cmap_gnames or len(g_to_u[gn]) > 1):
+                uni = g_to_u[gn]
+                if any(0x0980 <= ord(c) <= 0x09FF for c in uni):
+                    extras.append((gid, uni))
+        tt.close()
+    except Exception:
+        extras = []
+    _BENGALI_GSUB_CACHE[font_path] = extras
+    return extras
+
+
+def patch_doc_tounicode_from_font(doc: pymupdf.Document, font_path: str) -> None:
+    """Append GSUB Bengali ligature/substitution mappings to newly created ToUnicode CMaps in doc."""
+    extras = get_bengali_tounicode_extras(font_path)
+    if not extras:
+        return
+    blocks = []
+    for i in range(0, len(extras), 100):
+        chunk = extras[i : i + 100]
+        lines = [f"<{gid:04X}> <{uni.encode('utf-16-be').hex().upper()}>" for gid, uni in chunk]
+        blocks.append(f"{len(chunk)} beginbfchar\n" + "\n".join(lines) + "\nendbfchar")
+    patch_str = "\n".join(blocks) + "\nendcmap"
+    for x in range(1, doc.xref_length()):
+        try:
+            raw = doc.xref_stream(x)
+            if not raw or b"beginbfchar" not in raw or b"FontLockPatchedBN" in raw:
+                continue
+            s = raw.decode("latin1", errors="ignore")
+            if "endcmap" in s:
+                s2 = s.replace("endcmap", "% FontLockPatchedBN\n" + patch_str, 1)
+                doc.update_stream(x, s2.encode("latin1"))
+        except Exception:
+            pass
+
+
 def strip_subset_prefix(font_name: str) -> str:
     """Strip 6-uppercase-letter PDF subset prefix like 'ABCDEF+Georgia' -> 'Georgia'."""
     if not font_name:
@@ -277,6 +388,7 @@ class SystemFontIndex:
             if self._indexed:
                 return
             font_dirs = [
+                BUNDLED_FONTS_DIR,
                 os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"),
                 os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Windows", "Fonts"),
                 "/usr/share/fonts",
@@ -452,6 +564,22 @@ class SystemFontIndex:
                 continue
             families.add(fam)
         return sorted(families, key=lambda s: s.lower())
+
+    def find_bengali_font(
+        self, is_serif: bool = False, is_bold: bool = False, required_chars: str = ""
+    ) -> Optional[SystemFontEntry]:
+        """Pick best Bengali font (Noto Sans/Serif Bengali bundled first, then Nirmala/SolaimanLipi)."""
+        self.ensure_indexed()
+        preferred = (
+            ("Noto Serif Bengali", "Noto Sans Bengali", "Nirmala UI", "SolaimanLipi", "Rupali", "Mukti Narrow")
+            if is_serif
+            else ("Noto Sans Bengali", "Noto Serif Bengali", "Nirmala UI", "SolaimanLipi", "Rupali", "Mukti Narrow")
+        )
+        for fam in preferred:
+            m = self.find_match(fam, is_bold=is_bold, is_italic=False, required_chars=required_chars)
+            if m:
+                return m
+        return None
 
 
 SYSTEM_FONTS = SystemFontIndex()
@@ -882,6 +1010,12 @@ class PdfFontManager:
             for r in runs:
                 r["synth_bold"] = synth_b
                 r["synth_italic"] = synth_i
+            if font_choice != "__original__":
+                report["exact_font_preserved"] = False
+                if not report.get("unsupported_chars"):
+                    report["font_status"] = "fallback"
+                    if not report.get("fallback_font"):
+                        report["fallback_font"] = chosen_rf.pdf_name
             return runs, report
 
         if chosen_std_code is not None:
@@ -899,7 +1033,12 @@ class PdfFontManager:
             for r in runs:
                 r["synth_bold"] = False
                 r["synth_italic"] = False
-            report["exact_font_preserved"] = (font_choice == "__original__")
+            if font_choice != "__original__":
+                report["exact_font_preserved"] = False
+                if not report.get("unsupported_chars"):
+                    report["font_status"] = "fallback"
+                    if not report.get("fallback_font"):
+                        report["fallback_font"] = std_font.name
             return runs, report
 
         if chosen_sys is not None:
@@ -910,14 +1049,30 @@ class PdfFontManager:
             runs: List[dict] = []
             used_modes: Set[str] = set()
             missing_chars: List[str] = []
+            unsupported_chars: List[str] = []
             fb_label: Optional[str] = None
+            is_serif_sys = bool(orig_flags & 4) or ("serif" in chosen_sys.family.lower())
+
             for ch in text:
-                if ch in (" ", "\xa0") or sf.has_glyph(ord(ch)):
+                if ch in ("\n", "\r", "\t"):
                     info = {
                         "mode": "system_match",
                         "font": sf,
                         "builtin_name": None,
                         "font_buffer": sf_buf,
+                        "font_path": chosen_sys.path,
+                        "label": chosen_sys.full_name,
+                        "synth_bold": synth_b,
+                        "synth_italic": synth_i,
+                    }
+                    used_modes.add("system_match")
+                elif ch in (" ", "\xa0") or sf.has_glyph(ord(ch)):
+                    info = {
+                        "mode": "system_match",
+                        "font": sf,
+                        "builtin_name": None,
+                        "font_buffer": sf_buf,
+                        "font_path": chosen_sys.path,
                         "label": chosen_sys.full_name,
                         "synth_bold": synth_b,
                         "synth_italic": synth_i,
@@ -927,20 +1082,26 @@ class PdfFontManager:
                     missing_chars.append(ch)
                     used_modes.add("fallback")
                     um = None
-                    for uni_probe in ("Segoe UI", "Arial", "Cambria"):
-                        um = SYSTEM_FONTS.find_match(
-                            uni_probe, is_bold=want_bold, is_italic=want_italic, required_chars=ch
+                    if is_bengali_char(ch):
+                        um = SYSTEM_FONTS.find_bengali_font(
+                            is_serif=is_serif_sys, is_bold=want_bold, required_chars=ch
                         )
-                        if um:
-                            break
+                    if not um:
+                        for uni_probe in ("Noto Sans Bengali", "Segoe UI", "Arial", "Cambria", "Nirmala UI"):
+                            um = SYSTEM_FONTS.find_match(
+                                uni_probe, is_bold=want_bold, is_italic=want_italic, required_chars=ch
+                            )
+                            if um:
+                                break
                     if um:
                         uf = SYSTEM_FONTS.get_pymupdf_font(um)
-                        fb_label = um.full_name
+                        fb_label = um.family if "noto" in um.family.lower() else um.full_name
                         info = {
                             "mode": "fallback",
                             "font": uf,
                             "builtin_name": None,
                             "font_buffer": SYSTEM_FONTS.get_font_buffer(um),
+                            "font_path": um.path,
                             "label": um.full_name,
                             "synth_bold": want_bold and not um.is_bold,
                             "synth_italic": want_italic and not um.is_italic,
@@ -948,12 +1109,16 @@ class PdfFontManager:
                     else:
                         fb_code = ("hebi" if want_italic else "hebo") if want_bold else ("heit" if want_italic else "helv")
                         fb_f = pymupdf.Font(fb_code)
-                        fb_label = fb_f.name
+                        if fb_f.has_glyph(ord(ch)):
+                            fb_label = fb_f.name
+                        else:
+                            unsupported_chars.append(ch)
                         info = {
                             "mode": "fallback",
                             "font": fb_f,
                             "builtin_name": fb_code,
                             "font_buffer": None,
+                            "font_path": None,
                             "label": fb_f.name,
                             "synth_bold": False,
                             "synth_italic": False,
@@ -968,13 +1133,20 @@ class PdfFontManager:
                 else:
                     runs.append({**info, "text": ch})
 
+            for r in runs:
+                r["needs_shaping"] = needs_complex_shaping(r["text"])
+
+            font_status = "unsupported" if unsupported_chars else "fallback"
             report = {
                 "exact_font_preserved": False,
-                "primary_font": chosen_sys.full_name,
+                "font_status": font_status,
+                "primary_font": chosen_sys.family if "noto" in chosen_sys.family.lower() else chosen_sys.full_name,
                 "modes_used": sorted(used_modes),
                 "missing_from_subset": sorted(set(missing_chars)),
+                "unsupported_chars": sorted(set(unsupported_chars)),
                 "matched_system_font": chosen_sys.full_name,
-                "fallback_font": fb_label,
+                "fallback_font": fb_label or (chosen_sys.family if "noto" in chosen_sys.family.lower() else chosen_sys.full_name),
+                "bengali_used": any(is_bengali_char(c) for c in text),
             }
             return runs, report
 
@@ -997,7 +1169,8 @@ class PdfFontManager:
 
         Returns (runs, font_report) where each run is:
           {'text': str, 'mode': 'embedded'|'std14'|'peer_subset'|'system_match'|'fallback',
-           'font': pymupdf.Font, 'builtin_name': str|None, 'font_buffer': bytes|None, 'label': str}
+           'font': pymupdf.Font, 'builtin_name': str|None, 'font_buffer': bytes|None,
+           'font_path': str|None, 'needs_shaping': bool, 'label': str}
         """
         is_serif = bool(span_flags & 4)
         is_mono = bool(span_flags & 8)
@@ -1006,9 +1179,13 @@ class PdfFontManager:
 
         sys_match: Optional[SystemFontEntry] = None
         sys_match_checked = False
+        bn_match: Optional[SystemFontEntry] = None
+        bn_match_checked = False
         missing_chars: List[str] = []
+        unsupported_chars: List[str] = []
         used_modes: Set[str] = set()
         fallback_font_label: Optional[str] = None
+        matched_sys_label: Optional[str] = None
 
         def get_sys_match() -> Optional[SystemFontEntry]:
             nonlocal sys_match, sys_match_checked
@@ -1019,8 +1196,53 @@ class PdfFontManager:
                 )
             return sys_match
 
+        def get_bn_match(ch: str) -> Optional[SystemFontEntry]:
+            nonlocal bn_match, bn_match_checked
+            if not bn_match_checked:
+                bn_match_checked = True
+                bn_match = SYSTEM_FONTS.find_bengali_font(is_serif=is_serif, is_bold=is_bold, required_chars=ch)
+            return bn_match
+
+        has_any_bn = any(is_bengali_char(c) for c in text)
+        prefer_bn_entry = get_bn_match("ব") if has_any_bn else None
+
         def pick_char_font(ch: str) -> Tuple[str, dict]:
-            nonlocal fallback_font_label
+            nonlocal fallback_font_label, matched_sys_label
+            if ch in ("\n", "\r", "\t"):
+                if primary_font:
+                    mode = "std14" if primary_font.is_standard14 else "embedded"
+                    used_modes.add(mode)
+                    return ch, {
+                        "mode": mode,
+                        "font": primary_font.pymupdf_font,
+                        "builtin_name": primary_font.builtin_name,
+                        "font_buffer": primary_font.font_buffer,
+                        "font_path": None,
+                        "label": primary_font.pdf_name,
+                    }
+
+            # Keep shared spaces/punctuation in the Bengali shaped run when primary lacks Bengali
+            if (
+                has_any_bn
+                and prefer_bn_entry is not None
+                and (not primary_font or not primary_font.has_char("ব"))
+                and ch in (" ", "\xa0", "-", "—", "–", ",", ".", ":", ";", "(", ")", "/", "!")
+            ):
+                bf = SYSTEM_FONTS.get_pymupdf_font(prefer_bn_entry)
+                if ch in (" ", "\xa0") or bf.has_glyph(ord(ch)):
+                    if not (primary_font and primary_font.has_char(ch)):
+                        missing_chars.append(ch)
+                    used_modes.add("fallback")
+                    fallback_font_label = prefer_bn_entry.family
+                    return ch, {
+                        "mode": "fallback",
+                        "font": bf,
+                        "builtin_name": None,
+                        "font_buffer": SYSTEM_FONTS.get_font_buffer(prefer_bn_entry),
+                        "font_path": prefer_bn_entry.path,
+                        "label": prefer_bn_entry.full_name,
+                    }
+
             # 1. Exact primary embedded / std14 font from this span
             if primary_font and primary_font.has_char(ch):
                 mapped = primary_font.map_char_for_insert(ch)
@@ -1031,6 +1253,7 @@ class PdfFontManager:
                     "font": primary_font.pymupdf_font,
                     "builtin_name": primary_font.builtin_name,
                     "font_buffer": primary_font.font_buffer,
+                    "font_path": None,
                     "label": primary_font.pdf_name,
                 }
 
@@ -1044,6 +1267,7 @@ class PdfFontManager:
                     "font": peer.pymupdf_font,
                     "builtin_name": peer.builtin_name,
                     "font_buffer": peer.font_buffer,
+                    "font_path": None,
                     "label": peer.pdf_name,
                 }
 
@@ -1054,18 +1278,35 @@ class PdfFontManager:
                 if sf.has_glyph(ord(ch)):
                     missing_chars.append(ch)
                     used_modes.add("system_match")
-                    fallback_font_label = sm.full_name
+                    matched_sys_label = sm.full_name
                     return ch, {
                         "mode": "system_match",
                         "font": sf,
                         "builtin_name": None,
                         "font_buffer": SYSTEM_FONTS.get_font_buffer(sm),
+                        "font_path": sm.path,
                         "label": sm.full_name,
                     }
 
-            # 4. Last-resort style-matched fallback (keeping serif/mono + bold/italic)
+            # 4. Bengali / Indic font fallback (bundled Noto Sans/Serif Bengali first)
             missing_chars.append(ch)
             used_modes.add("fallback")
+            if is_bengali_char(ch):
+                bm = get_bn_match(ch)
+                if bm:
+                    bf = SYSTEM_FONTS.get_pymupdf_font(bm)
+                    if bf.has_glyph(ord(ch)):
+                        fallback_font_label = bm.family
+                        return ch, {
+                            "mode": "fallback",
+                            "font": bf,
+                            "builtin_name": None,
+                            "font_buffer": SYSTEM_FONTS.get_font_buffer(bm),
+                            "font_path": bm.path,
+                            "label": bm.full_name,
+                        }
+
+            # 5. Style-matched Standard 14 fallback (keeping serif/mono + bold/italic)
             if is_mono:
                 fb_code = ("cobi" if is_italic else "cobo") if is_bold else ("coit" if is_italic else "cour")
             elif is_serif:
@@ -1080,29 +1321,33 @@ class PdfFontManager:
                     "font": fb_font,
                     "builtin_name": fb_code,
                     "font_buffer": None,
+                    "font_path": None,
                     "label": fb_font.name,
                 }
 
-            # Unicode fallback (e.g. Segoe UI / Arial on Windows for symbols/non-Latin)
-            for uni_probe in ("Segoe UI", "Arial", "Cambria"):
+            # 6. Unicode fallback (Noto Bengali, Segoe UI, Arial, Cambria, Nirmala UI)
+            for uni_probe in ("Noto Sans Bengali", "Segoe UI", "Arial", "Cambria", "Nirmala UI"):
                 um = SYSTEM_FONTS.find_match(uni_probe, is_bold=is_bold, is_italic=is_italic, required_chars=ch)
                 if um:
                     uf = SYSTEM_FONTS.get_pymupdf_font(um)
-                    fallback_font_label = um.full_name
+                    fallback_font_label = um.family if "noto" in um.family.lower() else um.full_name
                     return ch, {
                         "mode": "fallback",
                         "font": uf,
                         "builtin_name": None,
                         "font_buffer": SYSTEM_FONTS.get_font_buffer(um),
+                        "font_path": um.path,
                         "label": um.full_name,
                     }
 
+            unsupported_chars.append(ch)
             fallback_font_label = fb_font.name
             return ch, {
                 "mode": "fallback",
                 "font": fb_font,
                 "builtin_name": fb_code,
                 "font_buffer": None,
+                "font_path": None,
                 "label": fb_font.name,
             }
 
@@ -1119,13 +1364,26 @@ class PdfFontManager:
             else:
                 runs.append({**info, "text": mapped_ch})
 
-        exact_only = used_modes <= {"embedded", "std14", "peer_subset"}
+        for r in runs:
+            r["needs_shaping"] = needs_complex_shaping(r["text"])
+
+        exact_only = (used_modes <= {"embedded", "std14", "peer_subset"}) and not unsupported_chars
+        if unsupported_chars:
+            font_status = "unsupported"
+        elif exact_only:
+            font_status = "exact"
+        else:
+            font_status = "fallback"
+
         report = {
             "exact_font_preserved": exact_only,
+            "font_status": font_status,
             "primary_font": primary_font.pdf_name if primary_font else strip_subset_prefix(font_name),
             "modes_used": sorted(used_modes),
             "missing_from_subset": sorted(set(missing_chars)),
-            "matched_system_font": fallback_font_label if "system_match" in used_modes else None,
+            "unsupported_chars": sorted(set(unsupported_chars)),
+            "matched_system_font": matched_sys_label if "system_match" in used_modes else None,
             "fallback_font": fallback_font_label if "fallback" in used_modes else None,
+            "bengali_used": has_any_bn,
         }
         return runs, report

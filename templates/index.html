@@ -24,7 +24,6 @@
     <nav class="toolbar-group" id="docControls" aria-label="Document controls" hidden>
       <div class="toolbar-cluster" data-cluster="file">
         <span class="file-pill" id="fileNamePill" title="Current PDF"></span>
-        <button type="button" class="btn btn-ghost btn-sm" id="btnOpenNew">Open PDF</button>
       </div>
 
       <div class="divider" aria-hidden="true"></div>
@@ -55,11 +54,6 @@
         <button type="button" class="btn btn-ghost btn-sm" id="btnRedo" disabled title="Redo (Ctrl+Y)">Redo</button>
       </div>
 
-      <label class="toggle-chip" id="chkShowBoxesWrap" title="Outline all editable text regions on the page">
-        <input type="checkbox" id="chkShowBoxes" checked />
-        <span>Text Boxes</span>
-      </label>
-
       <button type="button" class="btn btn-mode btn-sm" id="btnMoveMode" aria-pressed="false" title="Toggle Move Text mode with alignment guides (M)">
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M8 1v14M1 8h14M8 1l-2 2M8 1l2 2M8 15l-2-2M8 15l2-2M1 8l2-2M1 8l2 2M15 8l-2-2M15 8l-2 2"/>
@@ -73,6 +67,26 @@
         </svg>
         <span>Add Text</span>
       </button>
+
+      <div class="more-menu-wrap" id="moreMenuWrap">
+        <button type="button" class="btn btn-ghost btn-sm" id="btnMoreMenu" aria-haspopup="true" aria-expanded="false" aria-controls="moreMenuPopover" title="More editor tools">
+          <span>More</span>
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+        </button>
+        <div class="more-menu-popover" id="moreMenuPopover" role="menu" hidden>
+          <button type="button" class="more-item" id="btnOpenNew" role="menuitem">Open New PDF…</button>
+          <label class="more-item more-item-check" id="chkShowBoxesWrap" title="Outline all editable text regions on the page">
+            <input type="checkbox" id="chkShowBoxes" checked />
+            <span>Show Text Boxes</span>
+          </label>
+          <button type="button" class="more-item" id="btnBeforeAfter" role="menuitem" aria-pressed="false">Before / After Compare</button>
+          <button type="button" class="more-item" id="btnFindReplace" role="menuitem">Find &amp; Replace…</button>
+          <button type="button" class="more-item" id="btnRunAudit" role="menuitem">Pre-Download Check…</button>
+          <button type="button" class="more-item" id="btnToggleInspector" role="menuitem">Hide Inspector</button>
+          <div class="more-sep" role="separator"></div>
+          <button type="button" class="more-item more-item-danger" id="btnDeleteSession" role="menuitem">Close &amp; Delete Server File</button>
+        </div>
+      </div>
 
       <button type="button" class="btn btn-primary btn-sm" id="btnDownload">Download PDF</button>
 
@@ -89,105 +103,206 @@
   <main class="workspace">
     <!-- Empty / Upload State -->
     <section class="drop-screen" id="dropScreen" aria-label="Open a PDF document">
-      <div class="drop-layout">
-        <div class="drop-intro">
-          <div class="eyebrow">Direct PDF Text Replacement</div>
-          <h1>Edit PDF text without altering the typeface.</h1>
-          <p class="lead">
-            Open any PDF, click a line of text, and update the wording in place.
-            FontLock reads the embedded font tables directly so typeface, weight,
-            point size, color, and underlying graphics remain intact.
-          </p>
+      <div class="drop-layout-wrap">
+        <div class="drop-layout">
+          <div class="drop-intro">
+            <div class="eyebrow">Direct PDF Text Replacement · Bengali &amp; English</div>
+            <h1>Edit PDF Text. Keep the Original Style.</h1>
+            <p class="lead">
+              Update text directly inside your PDF while preserving fonts, colors,
+              spacing, and layout wherever supported.
+            </p>
 
-          <dl class="spec-list">
-            <div class="spec-item">
-              <dt>Embedded Font Lock</dt>
-              <dd>Reuses glyphs from the PDF's own embedded font or Standard 14 font first.</dd>
+            <dl class="spec-list">
+              <div class="spec-item">
+                <dt>3-State Font Lock</dt>
+                <dd>Clearly shows <strong>Exact Original Font</strong>, <strong>Fallback Font Used</strong>, or <strong>Unsupported Characters</strong> before you apply.</dd>
+              </div>
+              <div class="spec-item">
+                <dt>Bengali OpenType Ready</dt>
+                <dd>Shapes Bengali conjuncts &amp; vowel signs via HarfBuzz with bundled <code>Noto Sans Bengali</code> &amp; <code>Noto Serif Bengali</code>.</dd>
+              </div>
+              <div class="spec-item">
+                <dt>Collision &amp; Auto Fit</dt>
+                <dd>Detects neighbor &amp; table-border overlaps live, with 1-click Auto Fit or box wrapping.</dd>
+              </div>
+            </dl>
+          </div>
+
+          <div class="drop-card" id="dropCard" tabindex="0" role="region" aria-label="PDF drop zone">
+            <div class="drop-sheet-preview" aria-hidden="true">
+              <div class="sheet-line sheet-line-title"></div>
+              <div class="sheet-line sheet-line-sub"></div>
+              <div class="sheet-rule"></div>
+              <div class="sheet-line"></div>
+              <div class="sheet-line sheet-line-active"><span>Exact Font · Safe Bounds</span></div>
+              <div class="sheet-line sheet-line-short"></div>
             </div>
-            <div class="spec-item">
-              <dt>Subset Fallback Match</dt>
-              <dd>If a newly typed character was stripped from a subset, matches only that character to the same installed system font.</dd>
+            <h2 class="drop-card-title">Open a PDF to begin</h2>
+            <p class="drop-card-sub">Drag and drop a <code>.pdf</code> file (max 100 MB), or choose one from your device.</p>
+            <div class="drop-actions">
+              <button type="button" class="btn btn-primary btn-lg" id="btnPickFile">Choose PDF File</button>
+              <button type="button" class="btn btn-ghost btn-lg" id="btnLoadSample">Try Sample PDF</button>
             </div>
-            <div class="spec-item">
-              <dt>Non-Destructive Canvas</dt>
-              <dd>Leaves vector borders, table rules, shading, and images untouched.</dd>
-            </div>
-          </dl>
+          </div>
         </div>
 
-        <div class="drop-card" id="dropCard" tabindex="0" role="region" aria-label="PDF drop zone">
-          <div class="drop-sheet-preview" aria-hidden="true">
-            <div class="sheet-line sheet-line-title"></div>
-            <div class="sheet-line sheet-line-sub"></div>
-            <div class="sheet-rule"></div>
-            <div class="sheet-line"></div>
-            <div class="sheet-line sheet-line-active"><span>Locked Font · 12 pt</span></div>
-            <div class="sheet-line sheet-line-short"></div>
+        <!-- 3-Step Guide + Before/After Preview + Limitations & Privacy -->
+        <div class="home-sections">
+          <div class="home-steps" aria-label="How it works">
+            <div class="home-step">
+              <span class="step-num">1</span>
+              <div>
+                <strong>Open your PDF</strong>
+                <p>Upload any text-based PDF up to 100 MB or try the built-in sample invoice.</p>
+              </div>
+            </div>
+            <div class="home-step">
+              <span class="step-num">2</span>
+              <div>
+                <strong>Edit in place</strong>
+                <p>Click any line to edit text, mix styles, type Bengali with Noto fonts, or check Auto Fit if text is long.</p>
+              </div>
+            </div>
+            <div class="home-step">
+              <span class="step-num">3</span>
+              <div>
+                <strong>Verify &amp; Download</strong>
+                <p>Run Before/After compare and Pre-Download Check, then download your clean PDF or delete your session immediately.</p>
+              </div>
+            </div>
           </div>
-          <h2 class="drop-card-title">Open a PDF to begin</h2>
-          <p class="drop-card-sub">Drag and drop a <code>.pdf</code> file here, or select one from your computer.</p>
-          <div class="drop-actions">
-            <button type="button" class="btn btn-primary btn-lg" id="btnPickFile">Choose PDF File</button>
-            <button type="button" class="btn btn-ghost btn-lg" id="btnLoadSample">Load Sample Invoice</button>
+
+          <div class="home-grid-2">
+            <section class="home-info-card" aria-label="Before and after comparison">
+              <h3>Before &amp; After Precision</h3>
+              <div class="ba-preview">
+                <div class="ba-col">
+                  <span class="ba-tag">Before</span>
+                  <div class="ba-sample">
+                    <strong>Cloud Hosting &amp; Support</strong>
+                    <span>$350.00</span>
+                  </div>
+                </div>
+                <div class="ba-arrow" aria-hidden="true">&rarr;</div>
+                <div class="ba-col">
+                  <span class="ba-tag ba-tag-ok">After (Auto Fit / Style Locked)</span>
+                  <div class="ba-sample">
+                    <strong>Cloud Support &amp; Maintenance</strong>
+                    <span>$350.00</span>
+                  </div>
+                </div>
+              </div>
+              <p class="home-card-note">Vector borders, tables, and neighboring columns stay untouched and un-overlapped.</p>
+            </section>
+
+            <section class="home-info-card" aria-label="Privacy and limitations">
+              <h3>Processing, Limits &amp; Privacy</h3>
+              <ul class="home-limits-list">
+                <li><strong>Server Processing &amp; Retention:</strong> Uploaded PDFs (up to <strong>100 MB</strong>) are processed on the server in temporary session storage for Undo/Redo and page rendering, and automatically deleted after <strong>12 hours</strong>. You can also purge your file anytime with <em>Close &amp; Delete Server File</em>.</li>
+                <li><strong>Supported PDFs:</strong> Works on text-based PDFs. Image-only scanned PDFs (without embedded text) and encrypted/password-protected PDFs are not supported.</li>
+                <li><strong>Font Honesty:</strong> If typed characters (such as Bengali) are missing from the PDF's original font, FontLock clearly switches to a fallback font (e.g. <code>Noto Sans Bengali</code>) instead of claiming the original font was kept.</li>
+              </ul>
+            </section>
           </div>
+
+          <footer class="home-footer">
+            <span>FontLock PDF · Exact Font &amp; Layout Editor</span>
+            <nav class="footer-links" aria-label="Legal and support">
+              <button type="button" class="link-btn" data-info-doc="privacy">Privacy Policy</button>
+              <button type="button" class="link-btn" data-info-doc="terms">Terms</button>
+              <button type="button" class="link-btn" data-info-doc="faq">FAQ</button>
+              <button type="button" class="link-btn" data-info-doc="contact">Contact Support</button>
+            </nav>
+          </footer>
         </div>
       </div>
     </section>
 
     <!-- Editor State -->
     <section class="editor-shell" id="editorShell" aria-label="PDF editor workspace" hidden>
-      <div class="canvas-scroll" id="canvasScroll">
-        <div class="page-stage" id="pageStage">
-          <img id="pageImage" alt="Rendered PDF page" draggable="false" />
-          <div class="span-layer" id="spanLayer"></div>
-          <div class="snap-layer" id="snapLayer" aria-hidden="true"></div>
-          <div class="add-cursor-marker" id="addCursorMarker" hidden aria-hidden="true"></div>
+      <div class="canvas-column">
+        <div class="compare-bar" id="compareBar" hidden>
+          <span class="compare-label">Before / After Comparison</span>
+          <div class="seg-control" role="group" aria-label="Compare PDF state">
+            <button type="button" class="seg" id="btnViewBefore" aria-pressed="false">Before (Original)</button>
+            <button type="button" class="seg active" id="btnViewAfter" aria-pressed="true">After (Edited)</button>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" id="btnCloseCompare">Exit Compare</button>
+        </div>
 
-          <!-- Inline floating editor anchored to clicked span or new-text position -->
-          <div class="inline-popover" id="inlinePopover" role="dialog" aria-label="Inline text editor" hidden>
-            <div class="inline-meta" id="inlineDragHandle" title="Drag to reposition">
-              <span class="lock-dot" id="inlineLockDot" aria-hidden="true"></span>
-              <span class="inline-font-label" id="inlineFontLabel">Font Locked</span>
-              <div class="inline-meta-actions">
-                <span class="inline-hint">Select words to style part · Enter apply</span>
-                <button type="button" class="btn-inline-icon" id="btnInlineCopy" title="Copy / Duplicate text with same format" aria-label="Copy selected text with same format">
-                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <rect x="5.5" y="5.5" width="8" height="8" rx="1.4"/>
-                    <path d="M10.5 5.5V3.9A1.4 1.4 0 0 0 9.1 2.5H3.9A1.4 1.4 0 0 0 2.5 3.9v5.2a1.4 1.4 0 0 0 1.4 1.4h1.6"/>
-                  </svg>
-                </button>
-                <button type="button" class="btn-inline-icon btn-inline-danger" id="btnInlineDelete" title="Delete selected text" aria-label="Delete selected text">
-                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-                    <path d="M4 4l8 8M12 4l-8 8"/>
-                  </svg>
-                </button>
+        <button type="button" class="btn btn-ghost btn-xs inspector-reopen-btn" id="btnReopenInspector" hidden title="Show Inspector sidebar">Inspector</button>
+
+        <div class="canvas-scroll" id="canvasScroll">
+          <div class="page-stage" id="pageStage">
+            <img id="pageImage" alt="Rendered PDF page" draggable="false" />
+            <div class="span-layer" id="spanLayer"></div>
+            <div class="snap-layer" id="snapLayer" aria-hidden="true"></div>
+            <div class="overlap-layer" id="overlapLayer" aria-hidden="true"></div>
+            <div class="add-cursor-marker" id="addCursorMarker" hidden aria-hidden="true"></div>
+
+            <!-- Inline floating editor anchored to clicked span or new-text position -->
+            <div class="inline-popover" id="inlinePopover" role="dialog" aria-label="Inline text editor" hidden>
+              <div class="inline-meta" id="inlineDragHandle" title="Drag to reposition">
+                <span class="lock-dot" id="inlineLockDot" aria-hidden="true"></span>
+                <span class="inline-font-label" id="inlineFontLabel">Font Locked</span>
+                <span class="font-state-badge state-exact" id="inlineStateBadge">Exact Original Font</span>
+                <div class="inline-meta-actions">
+                  <button type="button" class="btn-inline-icon" id="btnInlineCopy" title="Copy / Duplicate text with same format" aria-label="Copy selected text with same format">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="5.5" y="5.5" width="8" height="8" rx="1.4"/>
+                      <path d="M10.5 5.5V3.9A1.4 1.4 0 0 0 9.1 2.5H3.9A1.4 1.4 0 0 0 2.5 3.9v5.2a1.4 1.4 0 0 0 1.4 1.4h1.6"/>
+                    </svg>
+                  </button>
+                  <button type="button" class="btn-inline-icon btn-inline-danger" id="btnInlineDelete" title="Delete selected text" aria-label="Delete selected text">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                      <path d="M4 4l8 8M12 4l-8 8"/>
+                    </svg>
+                  </button>
+                </div>
               </div>
-            </div>
 
-            <div class="inline-format-bar" id="inlineFormatBar" aria-label="Text formatting">
-              <select id="inlineFontSelect" class="fmt-select" aria-label="Text font" title="Text font (PDF original selected first)"></select>
-              <label class="fmt-size-wrap" title="Font size (pt)">
-                <input type="number" id="inlineSizeInput" class="fmt-size" min="4" max="144" step="0.5" value="12" aria-label="Font size in pt" />
-                <span>pt</span>
-              </label>
-              <input type="color" id="inlineColorInput" class="fmt-color" value="#18181b" aria-label="Text color" title="Text color" />
-              <div class="fmt-style-group" role="group" aria-label="Text style">
-                <button type="button" class="fmt-btn" id="btnInlineBold" aria-pressed="false" title="Bold"><strong>B</strong></button>
-                <button type="button" class="fmt-btn" id="btnInlineItalic" aria-pressed="false" title="Italic"><em>I</em></button>
-                <button type="button" class="fmt-btn" id="btnInlineUnderline" aria-pressed="false" title="Underline"><u>U</u></button>
-                <button type="button" class="fmt-btn" id="btnInlineStrike" aria-pressed="false" title="Strikethrough"><s>S</s></button>
+              <div class="inline-format-bar" id="inlineFormatBar" aria-label="Text formatting">
+                <select id="inlineFontSelect" class="fmt-select" aria-label="Text font" title="Text font (PDF original selected first)"></select>
+                <label class="fmt-size-wrap" title="Font size (pt)">
+                  <input type="number" id="inlineSizeInput" class="fmt-size" min="4" max="144" step="0.5" value="12" aria-label="Font size in pt" />
+                  <span>pt</span>
+                </label>
+                <input type="color" id="inlineColorInput" class="fmt-color" value="#18181b" aria-label="Text color" title="Text color" />
+                <div class="fmt-style-group" role="group" aria-label="Text style">
+                  <button type="button" class="fmt-btn" id="btnInlineBold" aria-pressed="false" title="Bold"><strong>B</strong></button>
+                  <button type="button" class="fmt-btn" id="btnInlineItalic" aria-pressed="false" title="Italic"><em>I</em></button>
+                  <button type="button" class="fmt-btn" id="btnInlineUnderline" aria-pressed="false" title="Underline"><u>U</u></button>
+                  <button type="button" class="fmt-btn" id="btnInlineStrike" aria-pressed="false" title="Strikethrough"><s>S</s></button>
+                </div>
               </div>
-            </div>
 
-            <div id="inlineInput" class="rich-inline-input" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Edit selected PDF text" spellcheck="false" data-placeholder="Type text..."></div>
-            <div class="inline-footer">
-              <div class="inline-subset-status" id="inlineSubsetStatus" aria-live="polite"></div>
-              <div class="inline-actions">
-                <button type="button" class="btn btn-ghost btn-sm" id="btnInlineCancel">Cancel</button>
-                <button type="button" class="btn btn-primary btn-sm" id="btnInlineApply">Apply</button>
+              <div id="inlineInput" class="rich-inline-input" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Edit selected PDF text" spellcheck="false" data-placeholder="Type text..."></div>
+
+              <!-- Live Bengali / Fallback / Overlap Preflight Warning & Quick Actions -->
+              <div class="preflight-box" id="inlinePreflightBox" hidden>
+                <div class="preflight-msg" id="inlinePreflightMsg"></div>
+                <div class="preflight-actions" id="inlinePreflightActions"></div>
+              </div>
+
+              <div class="inline-footer">
+                <div class="inline-subset-status" id="inlineSubsetStatus" aria-live="polite"></div>
+                <div class="inline-actions">
+                  <button type="button" class="btn btn-ghost btn-sm" id="btnInlineCancel">Cancel</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btnInlineApply">Apply</button>
+                </div>
               </div>
             </div>
           </div>
+        </div>
+
+        <!-- Mobile Bottom Action Bar -->
+        <div class="mobile-bottom-bar" id="mobileBottomBar" aria-label="Mobile quick actions">
+          <button type="button" class="mob-bar-btn" id="mobPrevPage" aria-label="Previous page">&lsaquo; Prev</button>
+          <button type="button" class="mob-bar-btn" id="mobNextPage" aria-label="Next page">Next &rsaquo;</button>
+          <button type="button" class="mob-bar-btn" id="mobAddText" aria-label="Add text">+ Text</button>
+          <button type="button" class="mob-bar-btn" id="mobMoveMode" aria-label="Move text">Move</button>
+          <button type="button" class="mob-bar-btn mob-bar-primary" id="mobDownload" aria-label="Download PDF">Save</button>
         </div>
       </div>
 
@@ -195,7 +310,7 @@
         <div class="inspector-section" id="docSummaryPanel">
           <div class="panel-head">
             <h2>Document</h2>
-            <span class="panel-tag">Read-only fonts</span>
+            <button type="button" class="btn btn-ghost btn-xs" id="btnCollapseInspector" title="Collapse Inspector">Hide</button>
           </div>
 
           <div class="kv-list">
@@ -284,6 +399,22 @@
             </div>
           </div>
 
+          <div class="layout-fit-panel" id="inspLayoutPanel">
+            <div class="layout-fit-head">
+              <span class="field-label">Box Width &amp; Fit</span>
+              <span class="layout-avail-pill" id="inspAvailWidth">Safe: — pt</span>
+            </div>
+            <div class="layout-fit-row">
+              <label class="fmt-size-wrap fmt-size-full" title="Wrap text inside box width (pt)">
+                <input type="number" id="inspBoxWidth" class="fmt-size" min="0" max="1200" step="5" placeholder="Auto" aria-label="Text box width in pt" />
+                <span>pt</span>
+              </label>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnInspWrapBox" title="Wrap text to safe available width">Wrap Box</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnInspAutoFit" title="Shrink font size to fit without overlapping neighbors">Auto Fit</button>
+            </div>
+            <div class="layout-fit-note" id="inspLayoutNote"></div>
+          </div>
+
           <div class="original-box">
             <span>Original text</span>
             <code id="inspOriginalText"></code>
@@ -365,6 +496,63 @@
         <button type="button" class="btn btn-ghost" id="btnConfirmCancel">Stay &amp; Keep Editing</button>
         <button type="button" class="btn btn-danger-solid" id="btnConfirmProceed">Refresh Page</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Find & Replace Modal -->
+  <div class="confirm-backdrop" id="findReplaceModal" role="dialog" aria-modal="true" aria-labelledby="frModalTitle" hidden>
+    <div class="confirm-card modal-wide">
+      <div class="modal-top">
+        <h2 class="confirm-title" id="frModalTitle">Find &amp; Replace</h2>
+        <button type="button" class="btn btn-ghost btn-xs" id="btnCloseFindReplace">Close</button>
+      </div>
+      <div class="fr-form">
+        <label class="field-label" for="frQuery">Find text</label>
+        <input type="text" id="frQuery" class="text-input" placeholder="Search text in PDF…" />
+        <label class="field-label" for="frReplace">Replace with</label>
+        <input type="text" id="frReplace" class="text-input" placeholder="Replacement text…" />
+        <div class="fr-opts">
+          <div class="seg-control" role="group" aria-label="Search scope">
+            <button type="button" class="seg active" id="btnFrScopePage" data-scope="current">Current Page</button>
+            <button type="button" class="seg" id="btnFrScopeAll" data-scope="all">All Pages</button>
+          </div>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chkFrCase" />
+            <span>Match Case</span>
+          </label>
+        </div>
+        <div class="fr-results" id="frResults">Enter text and click Preview to inspect matches.</div>
+      </div>
+      <div class="confirm-actions">
+        <button type="button" class="btn btn-ghost" id="btnFrPreview">Preview Matches</button>
+        <button type="button" class="btn btn-primary" id="btnFrApply">Replace All</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pre-Download Audit Modal -->
+  <div class="confirm-backdrop" id="auditModal" role="dialog" aria-modal="true" aria-labelledby="auditModalTitle" hidden>
+    <div class="confirm-card modal-wide">
+      <div class="modal-top">
+        <h2 class="confirm-title" id="auditModalTitle">Pre-Download Quality Check</h2>
+        <button type="button" class="btn btn-ghost btn-xs" id="btnCloseAudit">Close</button>
+      </div>
+      <div id="auditSummaryBody" class="audit-body"></div>
+      <div class="confirm-actions">
+        <button type="button" class="btn btn-ghost" id="btnAuditCancel">Back to Editor</button>
+        <button type="button" class="btn btn-primary" id="btnAuditDownload">Download PDF</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Privacy / Terms / FAQ / Support Info Modal -->
+  <div class="confirm-backdrop" id="infoModal" role="dialog" aria-modal="true" aria-labelledby="infoModalTitle" hidden>
+    <div class="confirm-card modal-wide">
+      <div class="modal-top">
+        <h2 class="confirm-title" id="infoModalTitle">Information</h2>
+        <button type="button" class="btn btn-ghost btn-xs" id="btnCloseInfoModal">Close</button>
+      </div>
+      <div id="infoModalBody" class="info-modal-body"></div>
     </div>
   </div>
 
